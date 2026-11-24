@@ -45,12 +45,19 @@ from typing import (
     Tuple,
     TypedDict,
     Union,
+    cast,
 )
 
+import base64
+import binascii
+import hashlib
+import hmac
+import json
 import logging
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
 
-from config import Error
+from config import FLASK_SESSION_KEY, Error
 from languages import RECOGNIZED_TO_SUPPORTED_LOCALES, set_game_locale
 from wordbase import Wordbase
 from dawgdictionary import PackedDawgDictionary
@@ -665,3 +672,227 @@ def find_hint(game: WarmupGame) -> Optional[HintDict]:
         moves=[f"{Board.ROWIDS[c.row]}{c.col + 1}={c.tile}" for c in m.covers()],
     )
 
+
+
+# The game token
+#
+# The client holds the game as a token, which it sends back with each
+# call. The token is "<version>.<payload>.<signature>": the version is
+# a short string such as "w1", the payload is the game data (see
+# WarmupGameData) with an expiry time, as base64url-encoded JSON, and the
+# signature is an HMAC-SHA256 of "<version>.<payload>". A token is
+# refused if it is malformed, changed, expired or of an unknown version.
+#
+# The signing key is derived from the Flask session key, which never
+# leaves the server, with a context string of its own, so that no new
+# secret is needed and the key is used for nothing else. It is a
+# different key from the one that signs login tokens (JWTs), and a
+# warm-up token is not a JWT: its first part is not a JWT header, so it
+# can never be accepted as a login token, nor a login token as a
+# warm-up token. The token is signed, not encrypted: a client that
+# decodes it can see the robot's rack, which gains it nothing.
+
+# The current token format version
+TOKEN_VERSION = "w1"
+# The form of a token version (a version of this form that is not
+# TOKEN_VERSION is reported as 'version' rather than 'invalid')
+_TOKEN_VERSION_RE = re.compile(r"^w[0-9]{1,3}$")
+# A token is valid for this long after it was issued
+TOKEN_LIFETIME = timedelta(days=30)
+# Tokens longer than this are refused without further ado. A finished
+# game of five turns gives a token of about a kilobyte.
+MAX_TOKEN_LENGTH = 4096
+# The context string from which the signing key is derived
+_TOKEN_KEY_CONTEXT = b"netskrafl.warmup.token.v1"
+_TOKEN_KEY = hmac.new(FLASK_SESSION_KEY, _TOKEN_KEY_CONTEXT, hashlib.sha256).digest()
+
+# Token errors, as reported to the client in the 'err' field
+TOKEN_INVALID = "invalid"
+TOKEN_EXPIRED = "expired"
+TOKEN_VERSION_ERR = "version"
+
+# Upper bounds on robot tuning values, for validation
+_MAX_PICK_FROM = 100
+_MAX_MOVES = 10
+
+
+class TokenError(Exception):
+    """A warm-up token that cannot be used; code is one of
+    TOKEN_INVALID, TOKEN_EXPIRED and TOKEN_VERSION_ERR"""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _b64encode(b: bytes) -> str:
+    """Encode bytes as unpadded base64url"""
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def _b64decode(s: str) -> bytes:
+    """Decode unpadded base64url; raises ValueError if malformed"""
+    if not s or not re.fullmatch(r"[A-Za-z0-9_-]+", s):
+        raise ValueError("Not base64url")
+    try:
+        return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    except binascii.Error as e:
+        raise ValueError(str(e)) from e
+
+
+def _signature(signed: str) -> bytes:
+    """Return the HMAC-SHA256 signature of the signed part of a token"""
+    return hmac.new(_TOKEN_KEY, signed.encode("ascii"), hashlib.sha256).digest()
+
+
+def parse_robot_tuning(value: Any) -> RobotTuning:
+    """Check and return a robot tuning dictionary; raises ValueError
+    if it is not one"""
+    if not isinstance(value, dict):
+        raise ValueError("The robot tuning must be an object")
+    d = cast(Dict[str, Any], value)
+    tuning = RobotTuning()
+    for key, val in d.items():
+        if key == "max_score":
+            if val is not None and (
+                not isinstance(val, int) or isinstance(val, bool) or val < 0
+            ):
+                raise ValueError("robot.max_score must be null or an integer >= 0")
+            tuning["max_score"] = val
+        elif key == "pick_from":
+            if (
+                not isinstance(val, int)
+                or isinstance(val, bool)
+                or not 1 <= val <= _MAX_PICK_FROM
+            ):
+                raise ValueError(f"robot.pick_from must be an integer 1-{_MAX_PICK_FROM}")
+            tuning["pick_from"] = val
+        elif key == "adaptive":
+            if not isinstance(val, bool):
+                raise ValueError("robot.adaptive must be true or false")
+            tuning["adaptive"] = val
+        elif key in ("discard_best_ratio_winning", "discard_best_ratio_losing"):
+            if (
+                not isinstance(val, (int, float))
+                or isinstance(val, bool)
+                or not 0.0 <= val < 1.0
+            ):
+                raise ValueError(f"robot.{key} must be a number from 0 up to 1")
+            tuning[key] = float(val)
+        else:
+            raise ValueError(f"Unknown robot tuning field: {key}")
+    return tuning
+
+
+def _parse_settings(value: Any) -> WarmupSettings:
+    """Check and return the settings recorded in a token"""
+    if not isinstance(value, dict):
+        raise ValueError("Settings must be an object")
+    d = cast(Dict[str, Any], value)
+    moves = d.get("moves")
+    variant = d.get("variant")
+    if not isinstance(moves, int) or isinstance(moves, bool) or not 1 <= moves <= _MAX_MOVES:
+        raise ValueError("Bad number of moves")
+    if not isinstance(variant, str):
+        raise ValueError("Bad variant")
+    return WarmupSettings(moves=moves, robot=parse_robot_tuning(d.get("robot")), variant=variant)
+
+
+def _parse_game_data(payload: Mapping[str, Any]) -> WarmupGameData:
+    """Check and return the game data in a token payload"""
+    lc = payload.get("lc")
+    if not isinstance(lc, str) or lc not in WARMUP_LOCALES:
+        raise ValueError("Bad game language")
+    ir = payload.get("ir")
+    if (
+        not isinstance(ir, list)
+        or len(cast(List[Any], ir)) != 2
+        or not all(isinstance(r, str) for r in cast(List[Any], ir))
+    ):
+        raise ValueError("Bad initial racks")
+    mv = payload.get("mv")
+    if not isinstance(mv, list):
+        raise ValueError("Bad move list")
+    moves: List[RecordedMove] = []
+    for m in cast(List[Any], mv):
+        if (
+            not isinstance(m, list)
+            or len(cast(List[Any], m)) != 3
+            or not all(isinstance(x, str) for x in cast(List[Any], m))
+        ):
+            raise ValueError("Bad move")
+        coord, tiles, rack = cast(List[str], m)
+        moves.append((coord, tiles, rack))
+    return WarmupGameData(
+        lc=lc,
+        set=_parse_settings(payload.get("set")),
+        ir=cast(List[str], ir),
+        mv=moves,
+    )
+
+
+def encode_token(data: WarmupGameData, *, now: Optional[datetime] = None) -> str:
+    """Return a signed token holding the given game data,
+    valid for TOKEN_LIFETIME from now"""
+    now = now or datetime.now(UTC)
+    payload: Dict[str, Any] = dict(data)
+    payload["exp"] = int((now + TOKEN_LIFETIME).timestamp())
+    body = _b64encode(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    signed = f"{TOKEN_VERSION}.{body}"
+    return f"{signed}.{_b64encode(_signature(signed))}"
+
+
+def decode_token(token: Any, *, now: Optional[datetime] = None) -> WarmupGameData:
+    """Verify a token and return the game data it holds.
+    Raises TokenError if the token cannot be used."""
+    if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_LENGTH:
+        raise TokenError(TOKEN_INVALID)
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise TokenError(TOKEN_INVALID)
+    version, body, sig = parts
+    if version != TOKEN_VERSION:
+        raise TokenError(
+            TOKEN_VERSION_ERR if _TOKEN_VERSION_RE.match(version) else TOKEN_INVALID
+        )
+    try:
+        signature = _b64decode(sig)
+    except ValueError:
+        raise TokenError(TOKEN_INVALID)
+    if not hmac.compare_digest(signature, _signature(f"{version}.{body}")):
+        raise TokenError(TOKEN_INVALID)
+    try:
+        payload = json.loads(_b64decode(body).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("The payload is not an object")
+        p = cast(Dict[str, Any], payload)
+        exp = p.get("exp")
+        if not isinstance(exp, int) or isinstance(exp, bool):
+            raise ValueError("No expiry time")
+        data = _parse_game_data(p)
+    except (ValueError, UnicodeDecodeError):
+        # Signed by us, but not in the form we write: should not happen
+        logging.warning("Warm-up token with a valid signature could not be parsed")
+        raise TokenError(TOKEN_INVALID)
+    if (now or datetime.now(UTC)).timestamp() >= exp:
+        raise TokenError(TOKEN_EXPIRED)
+    return data
+
+
+def game_from_token(token: Any) -> WarmupGame:
+    """Verify a token and rebuild the game it holds.
+    Raises TokenError if the token cannot be used."""
+    data = decode_token(token)
+    try:
+        return WarmupGame.rebuild(data)
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        # Signed by us, but not a game we can rebuild: should not happen
+        logging.warning(f"Warm-up token with a valid signature is not a game: {e!r}")
+        raise TokenError(TOKEN_INVALID)
+
+
+def game_token(game: WarmupGame) -> str:
+    """Return a fresh token for the game"""
+    return encode_token(game.data())
