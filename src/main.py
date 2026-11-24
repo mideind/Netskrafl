@@ -87,6 +87,7 @@ from api import api_blueprint
 from web import STATIC_FOLDER, web_blueprint
 from skraflstats import stats_blueprint
 from riddle import riddle_blueprint
+from warmup import warmup_blueprint
 
 
 # App version used for cache busting in production.
@@ -212,6 +213,7 @@ app.register_blueprint(web_blueprint)
 app.register_blueprint(stats_blueprint)
 app.register_blueprint(riddle_blueprint)
 app.register_blueprint(connect_blueprint)
+app.register_blueprint(warmup_blueprint)
 
 # Initialize the OAuth wrapper
 init_oauth(app)

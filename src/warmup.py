@@ -42,6 +42,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     TypedDict,
     Union,
@@ -56,13 +57,19 @@ import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 
-from config import FLASK_SESSION_KEY, Error
+from flask import Blueprint, request
+from flask.typing import ResponseReturnValue
+
+from config import FLASK_SESSION_KEY, Error, ResponseType, RouteType
+from basics import jsonify, RequestData
 from languages import RECOGNIZED_TO_SUPPORTED_LOCALES, set_game_locale
 from wordbase import Wordbase
 from dawgdictionary import PackedDawgDictionary
 from skrafldb import PrefsDict
 from skraflmechanics import (
+    BOARD_SIZE,
     Board,
     ChallengeMove,
     ExchangeMove,
@@ -628,6 +635,14 @@ def process_move(game: WarmupGame, movelist: Iterable[Any], mcount: int) -> Move
     return dict(game.client_state(HUMAN))
 
 
+def is_refusal(reply: MoveReply) -> bool:
+    """Return True if a reply of process_move() refuses the move. An accepted
+    move gives result 0, or 99 if the game is now over; a refusal never has
+    either code, since a move in a finished game is refused with
+    GAME_NOT_FOUND before it is checked."""
+    return reply.get("result") not in (Error.LEGAL, Error.GAME_OVER)
+
+
 def find_hint(game: WarmupGame) -> Optional[HintDict]:
     """Return a suggested word for the human, or None. Only words from the
     level-20 robot's word list, of three to six letters, placing at least
@@ -896,3 +911,115 @@ def game_from_token(token: Any) -> WarmupGame:
 def game_token(game: WarmupGame) -> str:
     """Return a fresh token for the game"""
     return encode_token(game.data())
+
+
+# The HTTP endpoints
+#
+# All calls are POST with a JSON body and a JSON reply. Every reply has
+# 'ok' (except /warmup/wordcheck, whose 'ok' means what it does in
+# /wordcheck), and a token that cannot be used is answered with
+# {"ok": false, "err": "invalid" | "expired" | "version"}. None of the
+# calls uses a session: /warmup/start is authorised like the anonymous
+# sign-in, and the others by the token alone.
+
+# Only allow POST requests to the warm-up endpoints
+_ONLY_POST: Sequence[str] = ["POST"]
+
+# Register the Flask blueprint for the warm-up endpoints
+warmup_blueprint = Blueprint("warmup", __name__, url_prefix="/warmup")
+
+
+def warmup_route(route: str, methods: Sequence[str] = _ONLY_POST) -> Any:
+    """Decorator for warm-up routes; checks that the name of the route function ends with '_api'"""
+
+    def decorator(f: RouteType) -> RouteType:
+
+        route_name = getattr(f, "__name__", "")
+        assert route_name.endswith(
+            "_api"
+        ), f"Name of warm-up API function '{route_name}' must end with '_api'"
+
+        @warmup_blueprint.route(route, methods=methods)
+        @wraps(f)
+        def wrapper(*args: Any, **kwargs: Any) -> ResponseReturnValue:
+            return f(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+@warmup_route("/state")
+def state_api() -> ResponseType:
+    """Return the full state of the game in the token, for continuing
+    a warm-up game after the app was restarted"""
+    rq = RequestData(request)
+    try:
+        game = game_from_token(rq.get("token"))
+    except TokenError as e:
+        return jsonify(ok=False, err=e.code)
+    return jsonify(
+        ok=True,
+        token=game_token(game),
+        warmup=game.progress_info(),
+        game=game.human_state(),
+    )
+
+
+@warmup_route("/move")
+def move_api() -> ResponseType:
+    """Make the human's move in the game in the token and return the
+    robot's answer, as /submitmove does for a robot game, with a new token.
+    A move refused by the rules gets the result code of /submitmove and
+    no token: the client keeps the one it has."""
+    rq = RequestData(request)
+    try:
+        game = game_from_token(rq.get("token"))
+    except TokenError as e:
+        return jsonify(ok=False, err=e.code)
+    reply = process_move(game, rq.get_list("moves"), rq.get_int("mcount"))
+    if is_refusal(reply):
+        return jsonify(ok=True, **reply)
+    return jsonify(
+        ok=True,
+        **reply,
+        token=game_token(game),
+        warmup=game.progress_info(),
+    )
+
+
+@warmup_route("/wordcheck")
+def wordcheck_api() -> ResponseType:
+    """Check a list of words against the dictionary of the game's language.
+    The reply is that of /wordcheck, where 'ok' is True if all the words
+    are valid; a token that cannot be used is told apart by 'err'."""
+    rq = RequestData(request)
+    try:
+        lc = decode_token(rq.get("token"))["lc"]
+    except TokenError as e:
+        return jsonify(ok=False, err=e.code)
+    words: List[Any] = rq.get_list("words")
+    word: Any = rq["word"]
+    # The same sanity check as /wordcheck: never more than 16 words
+    # (major-axis word plus up to 15 cross-axis words)
+    if (
+        not words
+        or len(words) > BOARD_SIZE + 1
+        or not all(isinstance(w, str) and len(w) <= BOARD_SIZE for w in words)
+    ):
+        return jsonify(ok=False)
+    wdb = Wordbase.dawg_for_locale(lc)
+    valid = [(w, w in wdb) for w in cast(List[str], words)]
+    ok = all(v[1] for v in valid)
+    return jsonify(word=word, ok=ok, valid=valid)
+
+
+@warmup_route("/hint")
+def hint_api() -> ResponseType:
+    """Suggest a word for the human in the game in the token, or null"""
+    rq = RequestData(request)
+    try:
+        game = game_from_token(rq.get("token"))
+    except TokenError as e:
+        return jsonify(ok=False, err=e.code)
+    return jsonify(ok=True, hint=find_hint(game))
