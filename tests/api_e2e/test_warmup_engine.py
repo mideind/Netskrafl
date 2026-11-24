@@ -108,9 +108,22 @@ class TestLocale:
         assert game_locale("no-NO") == "nb_NO"
         assert game_locale("en-AU") == "en_GB"
         assert game_locale("pl_XX") == "pl_PL"
+        assert game_locale("no_NO") == "nb_NO"
+        assert game_locale("nn") == "nn_NO"
+        assert game_locale("en") == "en_US"
+        assert game_locale(" is-IS ") == "is_IS"
         assert game_locale("de_DE") == "en_US"
+        assert game_locale("xx") == "en_US"
         assert game_locale("") == "en_US"
         assert game_locale(None) == "en_US"
+
+    def test_as_for_a_new_user(self) -> None:
+        """The game language is the locale that anonymous sign-in gives
+        a new user, wherever that is a game language"""
+        from languages import to_supported_locale
+
+        for lc in ("is", "is-IS", "en", "en-GB", "en_AU", "en-US", "pl", "nb", "nn-NO"):
+            assert game_locale(lc) == to_supported_locale(lc.replace("-", "_"))
 
 
 class TestStart:
@@ -123,7 +136,7 @@ class TestStart:
         assert game.player_to_move() == HUMAN
         assert game.num_moves() == 0
         assert not game.is_over()
-        assert game.progress_info() == {"made": 0, "total": 5}
+        assert game.progress_info() == {"made": 0, "total": 5, "robot_level": 20}
         # The racks and the bag make up the full tile set
         full = sorted(game.tileset.full_bag())
         in_play = game.state.rack(HUMAN) + game.state.rack(ROBOT)
@@ -200,14 +213,14 @@ class TestCap:
             assert reply["result"] == Error.LEGAL
             assert [p for p, _ in reply["newmoves"]] == [HUMAN, ROBOT]
             assert "lastmove" in reply
-            assert game.progress_info() == {"made": n, "total": 5}
+            assert game.progress_info() == {"made": n, "total": 5, "robot_level": 20}
         assert not game.is_over()
         [last] = play(game, kinds[-1:])
         assert game.is_over()
         assert last["result"] == Error.GAME_OVER
         # Nine moves: five by the human, four by the robot, alternating
         assert [mt.player for mt in game.moves] == [0, 1, 0, 1, 0, 1, 0, 1, 0]
-        assert game.progress_info() == {"made": 5, "total": 5}
+        assert game.progress_info() == {"made": 5, "total": 5, "robot_level": 20}
         # The robot did not answer the last turn
         assert "lastmove" not in last
         # newmoves: the human's last move and the OVER entry, nothing between

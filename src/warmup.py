@@ -62,12 +62,23 @@ from functools import wraps
 from flask import Blueprint, request
 from flask.typing import ResponseReturnValue
 
-from config import ANONYMOUS_PREFIX, FLASK_SESSION_KEY, Error, ResponseType, RouteType
+from config import (
+    ANONYMOUS_PREFIX,
+    DEFAULT_LOCALE,
+    FLASK_SESSION_KEY,
+    Error,
+    ResponseType,
+    RouteType,
+)
 from basics import is_cron_request, jsonify, RequestData
 from applog import log_fields
 from auth import authorized_as_anonymous, firebase_key
 from cache import memcache
-from languages import RECOGNIZED_TO_SUPPORTED_LOCALES, set_game_locale
+from languages import (
+    RECOGNIZED_TO_SUPPORTED_LOCALES,
+    set_game_locale,
+    to_supported_locale,
+)
 from wordbase import Wordbase
 from dawgdictionary import PackedDawgDictionary
 from skrafldb import ConfigModel, PrefsDict, UserModel
@@ -168,10 +179,12 @@ class WarmupSettings(TypedDict):
 
 
 class WarmupProgressDict(TypedDict):
-    """The 'warmup' field of the replies: turns made and turns in all"""
+    """The 'warmup' field of the replies: the human's turns made and in all,
+    and the level of the robot (so that the app can show its picture)"""
 
     made: int
     total: int
+    robot_level: int
 
 
 class HintDict(TypedDict):
@@ -192,17 +205,19 @@ def default_settings() -> WarmupSettings:
 
 
 def game_locale(lc: Optional[str]) -> str:
-    """Map a locale from a request to a warm-up game language. Hyphens and
-    underscores are both accepted, a language code alone ('is', 'nb') maps
-    to its game language, as do recognized variants ('en_AU' to 'en_GB');
+    """Map a locale from a request (what the app sends at anonymous sign-in:
+    its language setting, perhaps a bare language code such as 'is' or a
+    form with a hyphen) to a warm-up game language. The mapping is the one
+    that gives a new user their locale: hyphens become underscores and the
+    result goes through to_supported_locale(), so that 'is' gives 'is_IS'
+    and 'en-AU' gives 'en_GB', and an empty locale gives DEFAULT_LOCALE.
+    A supported locale that is not a game language (such as 'no_NO')
+    is played in the game language of its language code ('nb_NO'), and
     anything else is played as WARMUP_DEFAULT_LOCALE."""
-    lc = (lc or "").strip().replace("-", "_")
+    lc = to_supported_locale((lc or "").strip().replace("-", "_") or DEFAULT_LOCALE)
     if lc in WARMUP_LOCALES:
         return lc
-    mapped = RECOGNIZED_TO_SUPPORTED_LOCALES.get(lc)
-    if mapped is None and "_" in lc:
-        # A language code with a region that is not listed, such as 'is_XY'
-        mapped = RECOGNIZED_TO_SUPPORTED_LOCALES.get(lc.split("_")[0])
+    mapped = RECOGNIZED_TO_SUPPORTED_LOCALES.get(lc.split("_")[0])
     if mapped is not None and mapped in WARMUP_LOCALES:
         return mapped
     return WARMUP_DEFAULT_LOCALE
@@ -512,7 +527,9 @@ class WarmupGame(Game):
 
     def progress_info(self) -> WarmupProgressDict:
         """Return the 'warmup' field of the replies"""
-        return WarmupProgressDict(made=self.turns_made(), total=self.total_turns())
+        return WarmupProgressDict(
+            made=self.turns_made(), total=self.total_turns(), robot_level=self.robot_level
+        )
 
     def is_over(self) -> bool:
         """The game is over when the human has made all of their turns,
@@ -1348,7 +1365,16 @@ def config_api() -> ResponseType:
     carrying a valid X-Cron-Secret header, as /appversion is. A POST body
     of {"delete": true} removes the document (turning the feature off);
     otherwise the body replaces it in full. The reply holds the stored
-    document and the configuration in force."""
+    document and the configuration in force.
+
+    On a development server (RUNNING_LOCAL=true) no secret is needed, so
+    the warm-up is turned on for every new device with:
+
+        curl -X POST http://127.0.0.1:<port>/warmup/config \\
+            -H 'Content-Type: application/json' \\
+            -d '{"enabled": true, "percent": 100}'
+
+    and off again with -d '{"delete": true}'."""
     if not is_cron_request():
         return jsonify(ok=False, err="Restricted URL"), 403
     if request.method == "POST":

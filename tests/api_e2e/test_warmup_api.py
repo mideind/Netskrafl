@@ -108,7 +108,7 @@ class TestState:
         token = new_token("is_IS")
         data = post(client, "/warmup/state", {"token": token})
         assert data["ok"] is True
-        assert data["warmup"] == {"made": 0, "total": 5}
+        assert data["warmup"] == {"made": 0, "total": 5, "robot_level": 20}
         assert data["token"]
         game = data["game"]
         assert game["locale"] == "is_IS"
@@ -161,7 +161,7 @@ class TestMove:
         while True:
             reply = play_move(client, token, human_moves(client, token), mcount)
             made += 1
-            assert reply["warmup"] == {"made": made, "total": 5}
+            assert reply["warmup"] == {"made": made, "total": 5, "robot_level": 20}
             assert reply["player"] == HUMAN
             replies.append(reply)
             token, mcount = reply["token"], reply["num_moves"]
@@ -231,7 +231,7 @@ class TestMove:
         # and a robot answer (which may differ)
         assert first["newmoves"][0] == second["newmoves"][0]
         assert first["num_moves"] == second["num_moves"] == 2
-        assert first["warmup"] == second["warmup"] == {"made": 1, "total": 5}
+        assert first["warmup"] == second["warmup"] == {"made": 1, "total": 5, "robot_level": 20}
         # The game goes on from either reply
         for reply in (first, second):
             play_move(client, reply["token"], ["pass"], 2)
@@ -245,7 +245,7 @@ class TestMove:
             token = reply["token"]
         data = post(client, "/warmup/state", {"token": token})
         assert data["ok"] is True
-        assert data["warmup"] == {"made": 3, "total": 5}
+        assert data["warmup"] == {"made": 3, "total": 5, "robot_level": 20}
         game = data["game"]
         last = replies[-1]
         assert game["num_moves"] == 6
@@ -258,14 +258,14 @@ class TestMove:
         assert "lastmove" not in game
         # The token from /warmup/state continues the same game
         reply = play_move(client, data["token"], ["pass"], 6)
-        assert reply["warmup"] == {"made": 4, "total": 5}
+        assert reply["warmup"] == {"made": 4, "total": 5, "robot_level": 20}
 
     def test_other_number_of_moves(self, client: FlaskClient) -> None:
         settings = warmup.default_settings()
         token = new_token("en_GB", moves=3, robot=settings["robot"])
         replies = play_game(client, token)
         assert len(replies) == 3
-        assert replies[-1]["warmup"] == {"made": 3, "total": 3}
+        assert replies[-1]["warmup"] == {"made": 3, "total": 3, "robot_level": 20}
         assert replies[-1]["num_moves"] == 5
 
 
@@ -590,7 +590,7 @@ class TestStart:
         assert status == 200
         assert data["ok"] is True
         assert (data["flow"], data["reason"], data["variant"]) == ("warmup", "assigned", "w-x")
-        assert data["warmup"] == {"made": 0, "total": 5}
+        assert data["warmup"] == {"made": 0, "total": 5, "robot_level": 20}
         game = data["game"]
         assert game["locale"] == "is_IS"
         assert game["player"] == 0 and game["num_moves"] == 0
@@ -676,7 +676,7 @@ class TestStart:
     def test_settings_from_config(self, client: FlaskClient, configure: ConfigSetter) -> None:
         configure(enabled=True, percent=100, moves=3, robot={"max_score": 9})
         _, data = start(client, "warmup-test-device-settings", locale="en_GB")
-        assert data["warmup"] == {"made": 0, "total": 3}
+        assert data["warmup"] == {"made": 0, "total": 3, "robot_level": 20}
         token = data["token"]
         # The settings are fixed in the token when the game starts
         configure(enabled=True, percent=100, moves=5)
