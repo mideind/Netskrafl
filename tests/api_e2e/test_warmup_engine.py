@@ -389,13 +389,16 @@ class TestRebuild:
 
 
 class TestHint:
-    def candidates(self, game: WarmupGame) -> List[Tuple[int, str, int]]:
-        """All moves that the selection rules allow, as (score, word, tiles)"""
+    def candidates(
+        self, game: WarmupGame, any_score: bool = False
+    ) -> List[Tuple[int, str, int]]:
+        """All moves that the selection rules allow, as (score, word, tiles);
+        with any_score, also those that score more than the limit"""
         assert game.state is not None
         set_game_locale(game.locale)
         vocab = robot_vocabulary(game.locale)
         assert vocab is not None
-        limit = max(12, 1.5 * game.best_human_score())
+        limit = 10**6 if any_score else max(12, 1.5 * game.best_human_score())
         result: List[Tuple[int, str, int]] = []
         state = State(copy=game.state)
         for m, score in AutoPlayer(0, state).generate_best_moves(0):
@@ -419,14 +422,20 @@ class TestHint:
             for _ in range(4):
                 hint = find_hint(game)
                 allowed = self.candidates(game)
+                suitable = self.candidates(game, any_score=True)
                 if hint is None:
-                    assert not allowed
+                    assert not suitable
                     play(game, ["pass"])
                     continue
                 # Deterministic
                 assert find_hint(game) == hint
-                # The best allowed score, by the shortest allowed word
-                best = max(s for s, _, _ in allowed)
+                if allowed:
+                    # The best allowed score, by the shortest allowed word
+                    best = max(s for s, _, _ in allowed)
+                else:
+                    # Every suitable word is above the limit: the lowest one
+                    allowed = suitable
+                    best = min(s for s, _, _ in allowed)
                 assert hint["score"] == best
                 shortest = min(len(w) for s, w, _ in allowed if s == best)
                 assert len(hint["word"]) == shortest
@@ -444,9 +453,43 @@ class TestHint:
         game = WarmupGame.start("en_US", settings())
         for _ in range(4):
             hint = find_hint(game)
-            if hint is not None:
+            if hint is not None and self.candidates(game):
                 assert hint["score"] <= max(12, 1.5 * game.best_human_score())
             play(game, ["word"])
+
+    @pytest.mark.parametrize("lc", ALL_LOCALES)
+    def test_first_move_always_has_a_hint(self, lc: str, seeded: Any) -> None:
+        """The opening rack holds a suitable word, so there is a suggestion
+        even when every such word scores more than the limit"""
+        for n in range(60):
+            seeded(900 + n)
+            game = WarmupGame.start(lc, settings())
+            hint = find_hint(game)
+            assert hint is not None
+            if hint["score"] > 12:
+                # Nothing within the limit, and nothing lower than this
+                assert not self.candidates(game)
+                suitable = self.candidates(game, any_score=True)
+                assert hint["score"] == min(s for s, _, _ in suitable)
+            reply = process_move(game, hint["moves"], game.num_moves())
+            assert reply["result"] == Error.LEGAL
+
+    def test_lowest_word_when_all_are_above_the_limit(
+        self, seeded: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a limit that no word can meet, the suggestion is the
+        lowest-scoring suitable word, by the shortest such word"""
+        monkeypatch.setattr(warmup, "HINT_SCORE_FLOOR", 0)
+        seeded(950)
+        game = WarmupGame.start("en_US", settings())
+        suitable = self.candidates(game, any_score=True)
+        assert suitable
+        hint = find_hint(game)
+        assert hint is not None
+        assert find_hint(game) == hint
+        lowest = min(s for s, _, _ in suitable)
+        assert hint["score"] == lowest
+        assert len(hint["word"]) == min(len(w) for s, w, _ in suitable if s == lowest)
 
     def test_blank_only_rack(self) -> None:
         game = WarmupGame.start("en_US", settings())

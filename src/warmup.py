@@ -166,6 +166,8 @@ HINT_WORD_MAX = 6
 HINT_MIN_TILES = 2
 HINT_SCORE_FLOOR = 12
 HINT_SCORE_FACTOR = 1.5
+# Sort key of a candidate: score (negated or not), word length, position
+HintKey = Tuple[int, int, List[Tuple[int, int]]]
 
 
 class RobotTuning(TypedDict, total=False):
@@ -683,10 +685,13 @@ def is_refusal(reply: MoveReply) -> bool:
 def find_hint(game: WarmupGame) -> Optional[HintDict]:
     """Return a suggested word for the human, or None. Only words from the
     level-20 robot's word list, of three to six letters, placing at least
-    two tiles and no blank, scoring at most max(12, 1.5 x the human's best
-    move so far). Of those, the highest-scoring one, ties broken by the
-    shorter word and then by position, so that the same position always
-    gives the same hint."""
+    two tiles and no blank. Of those that score at most max(12, 1.5 x the
+    human's best move so far), the highest-scoring one. If every such word
+    scores more than that (as can happen on the first move, where the
+    start square doubles the word), the lowest-scoring one instead, so
+    that there is a suggestion whenever the rack holds a suitable word.
+    Ties are broken by the shorter word and then by position, so that the
+    same position always gives the same hint."""
     if game.is_over():
         return None
     assert game.state is not None
@@ -700,7 +705,9 @@ def find_hint(game: WarmupGame) -> Optional[HintDict]:
     state.set_rack(HUMAN, rack)
     vocab = robot_vocabulary(game.locale)
     limit = max(HINT_SCORE_FLOOR, HINT_SCORE_FACTOR * game.best_human_score())
-    best: Optional[Tuple[Tuple[int, int, List[Tuple[int, int]]], Move, int]] = None
+    # The best move within the limit, and the lowest-scoring one above it
+    best: Optional[Tuple[HintKey, Move, int]] = None
+    lowest: Optional[Tuple[HintKey, Move, int]] = None
     for m in AllMoves(0, state).all_moves():
         w = m.word()
         if not HINT_WORD_MIN <= len(w) <= HINT_WORD_MAX:
@@ -710,14 +717,19 @@ def find_hint(game: WarmupGame) -> Optional[HintDict]:
         if vocab is not None and w not in vocab:
             continue
         score = state.score(m)
+        position = [(c.row, c.col) for c in m.covers()]
         if score > limit:
+            key = (score, len(w), position)
+            if lowest is None or key < lowest[0]:
+                lowest = (key, m, score)
             continue
-        key = (-score, len(w), [(c.row, c.col) for c in m.covers()])
+        key = (-score, len(w), position)
         if best is None or key < best[0]:
             best = (key, m, score)
-    if best is None:
+    chosen = best or lowest
+    if chosen is None:
         return None
-    _, m, score = best
+    _, m, score = chosen
     return HintDict(
         word=m.word().upper(),
         score=score,
