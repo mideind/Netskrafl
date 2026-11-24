@@ -62,12 +62,15 @@ from functools import wraps
 from flask import Blueprint, request
 from flask.typing import ResponseReturnValue
 
-from config import FLASK_SESSION_KEY, Error, ResponseType, RouteType
-from basics import jsonify, RequestData
+from config import ANONYMOUS_PREFIX, FLASK_SESSION_KEY, Error, ResponseType, RouteType
+from basics import is_cron_request, jsonify, RequestData
+from applog import log_fields
+from auth import authorized_as_anonymous, firebase_key
+from cache import memcache
 from languages import RECOGNIZED_TO_SUPPORTED_LOCALES, set_game_locale
 from wordbase import Wordbase
 from dawgdictionary import PackedDawgDictionary
-from skrafldb import PrefsDict
+from skrafldb import ConfigModel, PrefsDict, UserModel
 from skraflmechanics import (
     BOARD_SIZE,
     Board,
@@ -1023,3 +1026,341 @@ def hint_api() -> ResponseType:
     except TokenError as e:
         return jsonify(ok=False, err=e.code)
     return jsonify(ok=True, hint=find_hint(game))
+
+
+# The rollout configuration
+#
+# Who gets the warm-up, and with which settings, is decided by one
+# configuration document, which can be changed without a deploy. It is
+# stored and cached like the app version record (see appversion.py): a
+# JSON document in the generic configuration table, with its own id,
+# cached for a minute, validated when it is written and again when it
+# is read, and replaced in full through an endpoint (/warmup/config)
+# that only accepts authorized scheduler/operations requests, as
+# /appversion does. Fields left out of the document take their defaults,
+# so a missing document means that the feature is off. Reads fail
+# closed: if the document cannot be read or is not valid, the defaults
+# apply.
+
+# The id of the configuration document
+WARMUP_CONFIG_ID = "warmup"
+# Cache namespace and key of the document. The app version record's
+# namespace is used, since cache.py's flush() covers only the namespaces
+# listed there, and this one is ("appversion|*").
+_CACHE_NAMESPACE = "appversion"
+_CACHE_KEY = "warmup"
+# Cache lifetime in seconds. Updates through /warmup/config invalidate
+# the cache at once; this only bounds staleness in other processes.
+_CACHE_TTL = 60
+# Stored in the cache when there is no document
+_NOT_CONFIGURED: Dict[str, Any] = {}
+
+# Bounds on the values in the configuration document
+_MAX_EXPERIMENT_LENGTH = 64
+_MAX_VARIANT_LENGTH = 32
+_MAX_FORCE_DEVICES = 1000
+MAX_DEVICE_ID_LENGTH = 256
+
+# The flows reported by /warmup/start
+CLASSIC = "classic"
+WARMUP = "warmup"
+
+# Client types, as in anonymous sign-in
+_CLIENT_TYPES = frozenset(("ios", "android", "web"))
+# Accepted app version strings, for the log
+_CLIENT_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
+
+
+class WarmupConfig(TypedDict):
+    """The rollout configuration of the warm-up game"""
+
+    # Master switch
+    enabled: bool
+    # Share of new devices that get the warm-up, 0-100
+    percent: int
+    # Game languages in the rollout, or None for all
+    locales: Optional[List[str]]
+    # Salt of the stable hash of device ids; changing it reshuffles
+    experiment: str
+    # Reported to the app and written to the log
+    variant: str
+    # The human's number of turns
+    moves: int
+    # Tuning of the warm-up robot
+    robot: RobotTuning
+    # Device ids that always get the warm-up
+    force: List[str]
+
+
+CONFIG_FIELDS = frozenset(
+    ("enabled", "percent", "locales", "experiment", "variant", "moves", "robot", "force")
+)
+
+
+def default_config() -> WarmupConfig:
+    """Return the default configuration: the feature is off"""
+    settings = default_settings()
+    return WarmupConfig(
+        enabled=False,
+        percent=0,
+        locales=None,
+        experiment="warmup-1",
+        variant=settings["variant"],
+        moves=settings["moves"],
+        robot=settings["robot"],
+        force=[],
+    )
+
+
+def _is_int(val: Any) -> bool:
+    """True if the value is an integer (and not a boolean)"""
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_config(values: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Validate a candidate configuration document. Returns (document, "")
+    if it is valid, or (None, error_message) otherwise. The document holds
+    only the fields given; the others take their defaults when it is read."""
+    doc: Dict[str, Any] = {}
+    for key, val in values.items():
+        if key not in CONFIG_FIELDS:
+            return None, f"Unknown field: {key}"
+        if key == "enabled":
+            if not isinstance(val, bool):
+                return None, "enabled must be true or false"
+        elif key == "percent":
+            if not _is_int(val) or not 0 <= val <= 100:
+                return None, "percent must be an integer 0-100"
+        elif key == "locales":
+            if val is not None:
+                if not isinstance(val, list) or not all(
+                    isinstance(lc, str) and lc in WARMUP_LOCALES
+                    for lc in cast(List[Any], val)
+                ):
+                    return None, (
+                        "locales must be null or a list of "
+                        + ", ".join(sorted(WARMUP_LOCALES))
+                    )
+                val = list(cast(List[str], val))
+        elif key == "experiment":
+            if not isinstance(val, str) or not 0 < len(val) <= _MAX_EXPERIMENT_LENGTH:
+                return None, f"experiment must be a string of 1-{_MAX_EXPERIMENT_LENGTH} characters"
+        elif key == "variant":
+            if not isinstance(val, str) or not 0 < len(val) <= _MAX_VARIANT_LENGTH:
+                return None, f"variant must be a string of 1-{_MAX_VARIANT_LENGTH} characters"
+        elif key == "moves":
+            if not _is_int(val) or not 1 <= val <= _MAX_MOVES:
+                return None, f"moves must be an integer 1-{_MAX_MOVES}"
+        elif key == "robot":
+            try:
+                val = dict(parse_robot_tuning(val))
+            except ValueError as e:
+                return None, str(e)
+        elif key == "force":
+            if (
+                not isinstance(val, list)
+                or len(cast(List[Any], val)) > _MAX_FORCE_DEVICES
+                or not all(
+                    isinstance(d, str) and 0 < len(d) <= MAX_DEVICE_ID_LENGTH
+                    for d in cast(List[Any], val)
+                )
+            ):
+                return None, (
+                    f"force must be a list of at most {_MAX_FORCE_DEVICES} device ids"
+                )
+            val = list(cast(List[str], val))
+        doc[key] = val
+    return doc, ""
+
+
+def effective_config(doc: Optional[Mapping[str, Any]]) -> WarmupConfig:
+    """Return the configuration in force, given a validated document:
+    the defaults, with the fields of the document. The robot tuning in
+    the document is added to the default tuning."""
+    cfg = default_config()
+    if doc:
+        robot = RobotTuning(**cfg["robot"])
+        robot.update(cast(RobotTuning, doc.get("robot") or {}))
+        cfg.update(cast(WarmupConfig, doc))
+        cfg["robot"] = robot
+    return cfg
+
+
+def load_stored_config() -> Optional[Dict[str, Any]]:
+    """Return the stored configuration document, or None if there is
+    none. Raises an exception if the database cannot be read."""
+    cached = memcache.get(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
+    if cached is not None:
+        return cast(Optional[Dict[str, Any]], cached or None)
+    doc = ConfigModel.get_doc(WARMUP_CONFIG_ID)
+    memcache.set(
+        _CACHE_KEY,
+        _NOT_CONFIGURED if doc is None else dict(doc),
+        time=_CACHE_TTL,
+        namespace=_CACHE_NAMESPACE,
+    )
+    return doc
+
+
+def load_config() -> WarmupConfig:
+    """Return the configuration in force. Fails closed: if the document
+    cannot be read or is not valid, the defaults apply (the feature is off)."""
+    try:
+        doc = load_stored_config()
+    except Exception as e:
+        logging.warning(f"Unable to load the warm-up configuration: {e}")
+        return default_config()
+    if doc is None:
+        return default_config()
+    valid, err = validate_config(doc)
+    if valid is None:
+        logging.warning(f"Invalid warm-up configuration: {err}")
+        return default_config()
+    return effective_config(valid)
+
+
+def save_config(doc: Mapping[str, Any]) -> None:
+    """Store a (validated) configuration document and invalidate the cache"""
+    ConfigModel.set_doc(WARMUP_CONFIG_ID, dict(doc))
+    memcache.delete(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
+
+
+def delete_config() -> None:
+    """Remove the configuration document and invalidate the cache"""
+    ConfigModel.delete_doc(WARMUP_CONFIG_ID)
+    memcache.delete(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
+
+
+def settings_from_config(cfg: WarmupConfig) -> WarmupSettings:
+    """Return the settings of a new warm-up game under the configuration"""
+    return WarmupSettings(
+        moves=cfg["moves"], robot=RobotTuning(**cfg["robot"]), variant=cfg["variant"]
+    )
+
+
+# Who gets the warm-up
+
+
+def bucket(experiment: str, device: str) -> int:
+    """Return the stable bucket, 0-99, of a device in an experiment"""
+    digest = hashlib.sha256(f"{experiment}\n{device}".encode("utf-8")).digest()
+    return int.from_bytes(digest[0:8], "big") % 100
+
+
+def device_has_account(device: str) -> bool:
+    """Return True if a user exists for the device: the user that
+    anonymous sign-in would give it (a read-only lookup)"""
+    return UserModel.fetch_account(ANONYMOUS_PREFIX + firebase_key(device)) is not None
+
+
+def assign(cfg: WarmupConfig, device: str, locale: str, replay: bool) -> Tuple[str, str]:
+    """Decide whether a device gets the warm-up or the classic flow, and
+    why. Returns (flow, reason). The decision is stable: the same device
+    gets the same answer as long as the configuration (and whether the
+    device has an account) is unchanged."""
+    if not cfg["enabled"]:
+        return CLASSIC, "off"
+    if replay:
+        return WARMUP, "replay"
+    if device in cfg["force"]:
+        return WARMUP, "forced"
+    if device_has_account(device):
+        return CLASSIC, "has_account"
+    if (locales := cfg["locales"]) is not None and locale not in locales:
+        return CLASSIC, "locale"
+    if bucket(cfg["experiment"], device) < cfg["percent"]:
+        return WARMUP, "assigned"
+    return CLASSIC, "not_selected"
+
+
+def _log_start(
+    *, flow: str, reason: str, variant: str, locale: str, client_type: str, client_version: str
+) -> None:
+    """Write the structured log entry of a /warmup/start call.
+    The device id is never logged."""
+    logging.info(
+        f"Warm-up start: {flow} ({reason}), variant {variant}, locale {locale}, "
+        f"client {client_type or '?'} {client_version or '?'}",
+        extra=log_fields(
+            "warmup_start",
+            flow=flow,
+            reason=reason,
+            variant=variant,
+            locale=locale,
+            client_type=client_type,
+            client_version=client_version,
+        ),
+    )
+
+
+@warmup_route("/start")
+def start_api() -> ResponseType:
+    """Decide whether a new device gets the warm-up game, and if so, start
+    one. Authorised with the same shared secret and the same check as the
+    anonymous sign-in; no session is needed or created."""
+    if not authorized_as_anonymous(request):
+        return jsonify(ok=False, err="unauthorized"), 401
+    rq = RequestData(request)
+    device = rq.get("device", "")
+    if not isinstance(device, str) or not device or len(device) > MAX_DEVICE_ID_LENGTH:
+        return jsonify(ok=False, err="device")
+    locale = rq.get("locale", "")
+    lc = game_locale(locale if isinstance(locale, str) else "")
+    client_type = rq.get("clientType", "")
+    if client_type and client_type not in _CLIENT_TYPES:
+        client_type = "other"
+    client_version = rq.get("clientVersion", "")
+    if client_version and (
+        not isinstance(client_version, str) or not _CLIENT_VERSION_RE.match(client_version)
+    ):
+        client_version = "other"
+    replay = rq.get_bool("replay", False)
+
+    cfg = load_config()
+    flow, reason = assign(cfg, device, lc, replay)
+    _log_start(
+        flow=flow,
+        reason=reason,
+        variant=cfg["variant"],
+        locale=lc,
+        client_type=cast(str, client_type),
+        client_version=cast(str, client_version),
+    )
+    if flow == CLASSIC:
+        return jsonify(ok=True, flow=flow, reason=reason)
+
+    game = WarmupGame.start(lc, settings_from_config(cfg))
+    return jsonify(
+        ok=True,
+        flow=flow,
+        reason=reason,
+        variant=cfg["variant"],
+        warmup=game.progress_info(),
+        token=game_token(game),
+        game=game.human_state(),
+    )
+
+
+@warmup_route("/config", methods=["GET", "POST"])
+def config_api() -> ResponseType:
+    """Read (GET) or replace (POST) the warm-up configuration document.
+    Restricted to authorized scheduler/operations requests, i.e. those
+    carrying a valid X-Cron-Secret header, as /appversion is. A POST body
+    of {"delete": true} removes the document (turning the feature off);
+    otherwise the body replaces it in full. The reply holds the stored
+    document and the configuration in force."""
+    if not is_cron_request():
+        return jsonify(ok=False, err="Restricted URL"), 403
+    if request.method == "POST":
+        j = request.get_json(silent=True)
+        if not isinstance(j, dict):
+            return jsonify(ok=False, err="Invalid JSON body"), 400
+        body = cast(Dict[str, Any], j)
+        if body.get("delete") is True:
+            delete_config()
+        else:
+            doc, err = validate_config(body)
+            if doc is None:
+                return jsonify(ok=False, err=err), 400
+            save_config(doc)
+    return jsonify(ok=True, config=load_stored_config(), effective=load_config())

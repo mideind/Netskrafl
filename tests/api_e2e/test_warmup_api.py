@@ -12,7 +12,8 @@ the shape of the normal game fails a test here.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import logging
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import pytest
 from flask.testing import FlaskClient
@@ -20,7 +21,9 @@ from flask.testing import FlaskClient
 import warmup
 from warmup import HUMAN, WarmupGame, game_token
 
-from tests.api_e2e.conftest import AuthHelper, FirebaseMock
+from tests.api_e2e.conftest import AuthHelper, DatabaseVerifier, FirebaseMock
+
+ConfigSetter = Callable[..., Dict[str, Any]]
 
 
 def new_token(lc: str = "en_US", **settings: Any) -> str:
@@ -428,3 +431,335 @@ class TestSameJsonAsNormalGame:
         assert [k for k in warmup_after] == [k for k in normal_after]
         assert [k for k in warmup_move if k in normal_move] == list(normal_move)
 
+
+
+def start(
+    client: FlaskClient, device: Optional[str], **body: Any
+) -> Tuple[int, Dict[str, Any]]:
+    """Call /warmup/start with the shared secret of anonymous sign-in"""
+    from config import AUTH_SECRET
+
+    if device is not None:
+        body["device"] = device
+    response = client.post(
+        "/warmup/start", json=body, headers={"Authorization": f"Bearer {AUTH_SECRET}"}
+    )
+    return response.status_code, response.get_json() or {}
+
+
+def flow_of(client: FlaskClient, device: str, **body: Any) -> Tuple[str, str]:
+    status, data = start(client, device, **body)
+    assert status == 200 and data["ok"] is True, data
+    return data["flow"], data["reason"]
+
+
+@pytest.fixture
+def configure(client: FlaskClient) -> Iterator[ConfigSetter]:
+    """Set the warm-up configuration document; it is removed afterwards"""
+
+    def set_config(**doc: Any) -> Dict[str, Any]:
+        response = client.post("/warmup/config", json=doc)
+        assert response.status_code == 200, response.data
+        return response.get_json()
+
+    yield set_config
+    client.post("/warmup/config", json={"delete": True})
+
+
+@pytest.mark.api_e2e
+class TestConfig:
+    def test_defaults(self, client: FlaskClient) -> None:
+        client.post("/warmup/config", json={"delete": True})
+        data = client.get("/warmup/config").get_json()
+        assert data["ok"] is True
+        assert data["config"] is None
+        effective = data["effective"]
+        assert effective == {
+            "enabled": False,
+            "percent": 0,
+            "locales": None,
+            "experiment": "warmup-1",
+            "variant": "w1",
+            "moves": 5,
+            "robot": {"max_score": warmup.DEFAULT_MAX_SCORE},
+            "force": [],
+        }
+
+    def test_update(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        data = configure(enabled=True, percent=25, robot={"pick_from": 20})
+        assert data["config"] == {"enabled": True, "percent": 25, "robot": {"pick_from": 20}}
+        effective = data["effective"]
+        assert effective["enabled"] is True and effective["percent"] == 25
+        assert effective["robot"] == {
+            "max_score": warmup.DEFAULT_MAX_SCORE,
+            "pick_from": 20,
+        }
+        # A POST replaces the document in full
+        data = configure(locales=["is_IS"])
+        assert data["config"] == {"locales": ["is_IS"]}
+        assert data["effective"]["enabled"] is False
+        # Read back from the database, not the cache
+        from cache import memcache
+
+        memcache.delete("warmup", namespace="appversion")
+        assert client.get("/warmup/config").get_json()["config"] == {"locales": ["is_IS"]}
+
+    @pytest.mark.parametrize(
+        "doc",
+        [
+            {"enabled": "yes"},
+            {"percent": 101},
+            {"percent": True},
+            {"locales": ["de_DE"]},
+            {"locales": "is_IS"},
+            {"experiment": ""},
+            {"variant": "x" * 33},
+            {"moves": 0},
+            {"moves": 11},
+            {"robot": {"max_score": -1}},
+            {"robot": {"vocab": "otcwl2014"}},
+            {"robot": 14},
+            {"force": "device"},
+            {"force": [""]},
+            {"unknown": 1},
+        ],
+    )
+    def test_invalid(self, client: FlaskClient, configure: ConfigSetter, doc: Dict[str, Any]) -> None:
+        configure(enabled=True)
+        response = client.post("/warmup/config", json=doc)
+        assert response.status_code == 400
+        assert response.get_json()["ok"] is False
+        # The stored document is unchanged
+        assert client.get("/warmup/config").get_json()["config"] == {"enabled": True}
+
+    def test_invalid_stored_document_fails_closed(self, client: FlaskClient) -> None:
+        from skrafldb import ConfigModel
+        from cache import memcache
+
+        ConfigModel.set_doc(warmup.WARMUP_CONFIG_ID, {"enabled": True, "percent": "all"})
+        memcache.delete("warmup", namespace="appversion")
+        try:
+            assert warmup.load_config()["enabled"] is False
+        finally:
+            warmup.delete_config()
+
+    def test_restricted(self, client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("warmup.is_cron_request", lambda: False)
+        assert client.get("/warmup/config").status_code == 403
+        assert client.post("/warmup/config", json={"enabled": True}).status_code == 403
+
+
+@pytest.mark.api_e2e
+class TestStart:
+    def test_credential(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100)
+        body = {"device": "warmup-test-device-cred"}
+        assert client.post("/warmup/start", json=body).status_code == 401
+        response = client.post(
+            "/warmup/start", json=body, headers={"Authorization": "Bearer wrong"}
+        )
+        assert response.status_code == 401
+        assert response.get_json() == {"ok": False, "err": "unauthorized"}
+
+    def test_missing_device(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100)
+        for device in (None, "", "x" * 257):
+            status, data = start(client, device, locale="en_US")
+            assert (status, data) == (200, {"ok": False, "err": "device"})
+
+    def test_off(self, client: FlaskClient) -> None:
+        client.post("/warmup/config", json={"delete": True})
+        status, data = start(client, "warmup-test-device-off", locale="is_IS")
+        assert (status, data) == (200, {"ok": True, "flow": "classic", "reason": "off"})
+        # Not even a replay when the feature is off
+        assert flow_of(client, "warmup-test-device-off", replay=True) == ("classic", "off")
+
+    def test_off_explicitly(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=False, percent=100, force=["warmup-test-device-off2"])
+        assert flow_of(client, "warmup-test-device-off2") == ("classic", "off")
+
+    def test_assigned(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100, variant="w-x")
+        status, data = start(
+            client,
+            "warmup-test-device-assigned",
+            locale="is-IS",
+            clientType="android",
+            clientVersion="1.6.0",
+        )
+        assert status == 200
+        assert data["ok"] is True
+        assert (data["flow"], data["reason"], data["variant"]) == ("warmup", "assigned", "w-x")
+        assert data["warmup"] == {"made": 0, "total": 5}
+        game = data["game"]
+        assert game["locale"] == "is_IS"
+        assert game["player"] == 0 and game["num_moves"] == 0
+        # The game is the one in the token
+        state = post(client, "/warmup/state", {"token": data["token"]})
+        assert state["game"] == game
+        assert list(data) == ["ok", "flow", "reason", "variant", "warmup", "token", "game"]
+
+    def test_not_selected(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=0)
+        status, data = start(client, "warmup-test-device-ns", locale="en_US")
+        assert data == {"ok": True, "flow": "classic", "reason": "not_selected"}
+
+    def test_replay(self, client: FlaskClient, auth: AuthHelper, configure: ConfigSetter) -> None:
+        device = "warmup-test-device-replay"
+        auth.login_anonymous(device)
+        auth.logout()
+        configure(enabled=True, percent=0, locales=["pl_PL"])
+        # Neither the percentage, the language list nor the account check apply
+        assert flow_of(client, device, locale="en_US", replay=True) == ("warmup", "replay")
+        assert flow_of(client, device, locale="en_US") == ("classic", "has_account")
+
+    def test_forced(self, client: FlaskClient, auth: AuthHelper, configure: ConfigSetter) -> None:
+        device = "warmup-test-device-forced"
+        auth.login_anonymous(device)
+        auth.logout()
+        configure(enabled=True, percent=0, locales=["pl_PL"], force=[device])
+        assert flow_of(client, device, locale="en_US") == ("warmup", "forced")
+        assert flow_of(client, "warmup-test-device-unforced", locale="pl_PL") == (
+            "classic",
+            "not_selected",
+        )
+
+    def test_has_account(self, client: FlaskClient, auth: AuthHelper, configure: ConfigSetter) -> None:
+        device = "warmup-test-device-account"
+        configure(enabled=True, percent=100)
+        # No user for this device yet
+        assert flow_of(client, device) == ("warmup", "assigned")
+        auth.login_anonymous(device)
+        auth.logout()
+        assert flow_of(client, device) == ("classic", "has_account")
+        # The user's session plays no part: a fresh client without one
+        # gets the same answer
+        assert flow_of(client.application.test_client(), device) == ("classic", "has_account")
+
+    def test_locale(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100, locales=["is_IS", "nb_NO"])
+        device = "warmup-test-device-locale"
+        assert flow_of(client, device, locale="en_US") == ("classic", "locale")
+        assert flow_of(client, device, locale="de-DE") == ("classic", "locale")
+        assert flow_of(client, device) == ("classic", "locale")
+        assert flow_of(client, device, locale="is") == ("warmup", "assigned")
+        assert flow_of(client, device, locale="no_NO") == ("warmup", "assigned")
+        _, data = start(client, device, locale="nb-NO")
+        assert data["game"]["locale"] == "nb_NO"
+
+    def test_unknown_locale_is_english(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100)
+        _, data = start(client, "warmup-test-device-de", locale="de_DE")
+        assert data["game"]["locale"] == "en_US"
+
+    def test_stable_assignment(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=50, experiment="warmup-test")
+        devices = [f"warmup-test-device-stable-{n}" for n in range(40)]
+        first = {d: flow_of(client, d) for d in devices}
+        assert {first[d] for d in devices} == {
+            ("warmup", "assigned"),
+            ("classic", "not_selected"),
+        }
+        for d in devices:
+            assert flow_of(client, d) == first[d]
+            expected = "warmup" if warmup.bucket("warmup-test", d) < 50 else "classic"
+            assert first[d][0] == expected
+        # Raising the percentage only adds devices
+        configure(enabled=True, percent=80, experiment="warmup-test")
+        for d in devices:
+            if first[d][0] == "warmup":
+                assert flow_of(client, d)[0] == "warmup"
+        # Another experiment name reshuffles
+        configure(enabled=True, percent=50, experiment="warmup-test-2")
+        assert {d: flow_of(client, d) for d in devices} != first
+
+    def test_settings_from_config(self, client: FlaskClient, configure: ConfigSetter) -> None:
+        configure(enabled=True, percent=100, moves=3, robot={"max_score": 9})
+        _, data = start(client, "warmup-test-device-settings", locale="en_GB")
+        assert data["warmup"] == {"made": 0, "total": 3}
+        token = data["token"]
+        # The settings are fixed in the token when the game starts
+        configure(enabled=True, percent=100, moves=5)
+        replies = play_game(client, token)
+        assert len(replies) == 3
+        game = post(client, "/warmup/state", {"token": replies[-1]["token"]})["game"]
+        robot = [e[1][2] for e in game["moves"] + game["newmoves"] if e[0] == 1]
+        assert all(s <= 9 for s in robot)
+
+    def test_log_entry(
+        self, client: FlaskClient, configure: ConfigSetter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        device = "warmup-test-device-log-5f3a"
+        configure(enabled=True, percent=100, variant="w-log")
+        with caplog.at_level(logging.INFO):
+            _, data = start(
+                client, device, locale="pl-PL", clientType="ios", clientVersion="1.6.0"
+            )
+            start(client, device, locale="pl-PL", clientType="ios", clientVersion="<script>")
+        entries = [
+            getattr(r, "json_fields") for r in caplog.records
+            if (getattr(r, "json_fields", None) or {}).get("event") == "warmup_start"
+        ]
+        assert entries[0] == {
+            "event": "warmup_start",
+            "flow": "warmup",
+            "reason": "assigned",
+            "variant": "w-log",
+            "locale": "pl_PL",
+            "client_type": "ios",
+            "client_version": "1.6.0",
+        }
+        assert entries[1]["client_version"] == "other"
+        assert len(entries) == 2
+        # Neither the device id nor the token is logged, anywhere
+        for record in caplog.records:
+            text = record.getMessage() + repr(getattr(record, "json_fields", ""))
+            assert device not in text
+            assert data["token"] not in text
+
+
+@pytest.mark.api_e2e
+class TestNothingWritten:
+    def test_complete_warmup_writes_nothing(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+        configure: ConfigSetter,
+        mock_firebase: FirebaseMock,
+    ) -> None:
+        device = "warmup-test-device-nothing-written"
+        configure(enabled=True, percent=100)
+        before = db.table_digests()
+        assert "games" in before and "elo_ratings" in before and "stats" in before
+
+        # A complete warm-up game, with every call
+        _, data = start(client, device, locale="en_US", clientType="android")
+        assert data["flow"] == "warmup"
+        token = data["token"]
+        post(client, "/warmup/state", {"token": token})
+        post(client, "/warmup/wordcheck", {"token": token, "word": "cat", "words": ["cat"]})
+        replies = play_game(client, token)
+        assert replies[-1]["result"] == 99
+        post(client, "/warmup/state", {"token": replies[-1]["token"]})
+        # A replay of the game
+        assert flow_of(client, device, replay=True) == ("warmup", "replay")
+
+        after = db.table_digests()
+        assert after == before
+        assert mock_firebase.messages == [] and mock_firebase.push_notifications == []
+
+        # The same device, after an anonymous sign-in, can start three normal
+        # games, and the limit on unfinished games applies as usual
+        uld = auth.login_anonymous(device)
+        assert uld["new"] is True
+        # (The digests do see what the app writes: the sign-in created a user)
+        signed_in = db.table_digests()
+        assert signed_in["users"][0] == after["users"][0] + 1
+        for _ in range(3):
+            created = client.post("/initgame", json={"opp": "robot-15"}).get_json()
+            assert created["ok"] is True, created
+        created = client.post("/initgame", json={"opp": "robot-15"}).get_json()
+        assert created == {"ok": False, "err": "game_limit_reached"}
+        auth.logout()
+        assert flow_of(client, device) == ("classic", "has_account")
