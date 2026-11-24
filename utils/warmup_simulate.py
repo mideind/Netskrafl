@@ -63,6 +63,7 @@ from warmup import (  # noqa: E402
     WarmupGame,
     WarmupRobot,
     WarmupSettings,
+    default_settings,
     robot_kwargs,
 )
 
@@ -84,9 +85,10 @@ def play_game(task: Task) -> GameResult:
     # Reproducible draws and choices within this process
     setattr(skraflmechanics.Bag, "RNG", random.Random(seed))
     setattr(skraflplayer, "random", random.Random(seed + 1))
-    settings = WarmupSettings(
-        moves=DEFAULT_MOVES, robot=RobotTuning(max_score=max_score), variant="sim"
-    )
+    # The default tuning of the warm-up robot, with the ceiling under test
+    tuning = RobotTuning(**default_settings()["robot"])
+    tuning["max_score"] = max_score
+    settings = WarmupSettings(moves=DEFAULT_MOVES, robot=tuning, variant="sim")
     game = WarmupGame.start(locale, settings)
     standin_kwargs = robot_kwargs(locale, RobotTuning())
     while not game.is_over():
@@ -110,6 +112,32 @@ def parse_max_scores(s: str) -> List[Optional[int]]:
         if part:
             result.append(None if part == "none" else int(part))
     return result
+
+
+def read_totals(path: str) -> List[int]:
+    """Read a file with one total per line (the totals real players
+    reached over their turns in a game of this length)"""
+    with open(path, "r", encoding="utf-8") as f:
+        return [int(line) for line in f if line.strip()]
+
+
+def share_ahead(human_totals: Sequence[int], results: Sequence[GameResult]) -> float:
+    """Return the share, in percent, of all pairings of a human total
+    with a simulated robot total in which the human is ahead"""
+    robot_totals = sorted(sum(robot) for robot, _ in results)
+    n = len(robot_totals)
+    ahead = 0
+    for h in human_totals:
+        # Number of robot totals strictly below h, by binary search
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if robot_totals[mid] < h:
+                lo = mid + 1
+            else:
+                hi = mid
+        ahead += lo
+    return 100.0 * ahead / (n * len(human_totals))
 
 
 def summarize(results: Sequence[GameResult]) -> Tuple[float, List[float], float]:
@@ -141,8 +169,14 @@ def main() -> None:
         default=13.5,
         help="suggest the highest ceiling whose mean is at most this many points per move",
     )
+    parser.add_argument(
+        "--human-totals",
+        help="file with one total per line, as reached by real players over their "
+        "turns; adds a column with the share of them ahead of the robot",
+    )
     args = parser.parse_args()
     max_scores = parse_max_scores(args.max_scores)
+    human_totals = read_totals(args.human_totals) if args.human_totals else []
 
     tasks: List[Task] = [
         (lc, ms, args.seed * 1_000_000 + n * 2)
@@ -163,6 +197,7 @@ def main() -> None:
     header = (
         f"{'locale':<7} {'max_score':>9} {'pts/move':>8} {'total':>6} "
         f"{'p10':>5} {'q1':>5} {'median':>6} {'q3':>5} {'p90':>5} {'stand-in wins':>13}"
+        + (f" {'real totals ahead':>17}" if human_totals else "")
     )
     print(header)
     print("-" * len(header))
@@ -177,6 +212,7 @@ def main() -> None:
             print(
                 f"{lc:<7} {label:>9} {per_move:8.1f} {mean:6.1f} {p10:5.0f} {q1:5.0f} "
                 f"{med:6.0f} {q3:5.0f} {p90:5.0f} {wins:12.0f}%"
+                + (f" {share_ahead(human_totals, chunk):16.0f}%" if human_totals else "")
             )
             if per_move <= args.target and ms is not None:
                 if suggestion is None or int(suggestion) < ms:

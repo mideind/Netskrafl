@@ -481,7 +481,7 @@ class TestConfig:
             "experiment": "warmup-1",
             "variant": "w1",
             "moves": 5,
-            "robot": {"max_score": warmup.DEFAULT_MAX_SCORE},
+            "robot": dict(warmup.default_settings()["robot"]),
             "force": [],
         }
 
@@ -491,7 +491,7 @@ class TestConfig:
         effective = data["effective"]
         assert effective["enabled"] is True and effective["percent"] == 25
         assert effective["robot"] == {
-            "max_score": warmup.DEFAULT_MAX_SCORE,
+            **warmup.default_settings()["robot"],
             "pick_from": 20,
         }
         # A POST replaces the document in full
@@ -635,6 +635,25 @@ class TestStart:
         # The user's session plays no part: a fresh client without one
         # gets the same answer
         assert flow_of(client.application.test_client(), device) == ("classic", "has_account")
+
+    def test_has_account_after_guest_signs_in_with_provider(
+        self, client: FlaskClient, auth: AuthHelper, configure: ConfigSetter
+    ) -> None:
+        """A guest who has signed in with a provider keeps the user id of
+        the device but gets another account: the device still has a user"""
+        device = "warmup-test-device-upgraded"
+        configure(enabled=True, percent=100)
+        guest = auth.login_anonymous(device)
+        # Signing in with a provider in the guest's session upgrades the guest
+        upgraded = auth.login_user(
+            sub="warmup-test-provider-account",
+            name="Warmup Tester",
+            email="warmup-tester@example.com",
+        )
+        assert upgraded["user_id"] == guest["user_id"]
+        assert upgraded["account"] != guest["account"]
+        auth.logout()
+        assert flow_of(client, device) == ("classic", "has_account")
 
     def test_locale(self, client: FlaskClient, configure: ConfigSetter) -> None:
         configure(enabled=True, percent=100, locales=["is_IS", "nb_NO"])

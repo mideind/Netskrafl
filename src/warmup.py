@@ -124,11 +124,21 @@ DEFAULT_MOVES = 5
 
 # Default ceiling on the score of the robot's moves, chosen by
 # simulation (utils/warmup_simulate.py, 600 games per setting against a
-# stand-in that plays the level-20 robot's moves of at most 20 points):
-# the highest ceiling at which the robot averages at most 13.5 points
-# per move in Icelandic. 18 gave 12.6 points per move (12.9 in en_US);
-# 20 gave 13.7; no ceiling gave 20.1 (16.8 in en_US).
-DEFAULT_MAX_SCORE = 18
+# stand-in that plays the level-20 robot's moves of at most 20 points).
+# With a ceiling of 20 the robot averages 13.7 points per move in both
+# Icelandic and U.S. English (12.4 and 12.7 with 18; 14.8 and 14.5 with
+# 22; 20.3 and 16.8 with no ceiling). Set against the totals that real
+# new players reached over five moves of an ordinary first game, 20 puts
+# about three in four of them ahead of the robot at the end, which is the
+# aim; 18 puts about 82% ahead and 22 about 71%. The opening rack rule
+# and the guidance in the app should raise the share somewhat, so the
+# ceiling is the first thing to revisit when real figures arrive; it is
+# changed in the configuration document, not here.
+DEFAULT_MAX_SCORE = 20
+# The level-20 robot leaves out a larger share of its best candidates when
+# it is ahead than when it is behind. The warm-up robot leaves out the same
+# share either way, so that its play never depends on the human's score.
+DEFAULT_DISCARD_BEST_RATIO = 0.25
 
 # The opening rack of the human must hold at least one word of this
 # many letters from the level-20 robot's word list
@@ -202,7 +212,11 @@ def default_settings() -> WarmupSettings:
     """Return the default settings of a warm-up game"""
     return WarmupSettings(
         moves=DEFAULT_MOVES,
-        robot=RobotTuning(max_score=DEFAULT_MAX_SCORE),
+        robot=RobotTuning(
+            max_score=DEFAULT_MAX_SCORE,
+            discard_best_ratio_winning=DEFAULT_DISCARD_BEST_RATIO,
+            discard_best_ratio_losing=DEFAULT_DISCARD_BEST_RATIO,
+        ),
         variant="w1",
     )
 
@@ -1269,8 +1283,11 @@ def bucket(experiment: str, device: str) -> int:
 
 def device_has_account(device: str) -> bool:
     """Return True if a user exists for the device: the user that
-    anonymous sign-in would give it (a read-only lookup)"""
-    return UserModel.fetch_account(ANONYMOUS_PREFIX + firebase_key(device)) is not None
+    anonymous sign-in would give it (read-only lookups). The user is
+    looked up by id as well as by account: a guest who has since signed
+    in with a provider keeps the user id but has another account."""
+    uid = ANONYMOUS_PREFIX + firebase_key(device)
+    return UserModel.fetch(uid) is not None or UserModel.fetch_account(uid) is not None
 
 
 def assign(cfg: WarmupConfig, device: str, locale: str, replay: bool) -> Tuple[str, str]:
