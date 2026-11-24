@@ -123,9 +123,12 @@ WARMUP_BOARD_TYPE = "explo"
 DEFAULT_MOVES = 5
 
 # Default ceiling on the score of the robot's moves, chosen by
-# simulation (utils/warmup_simulate.py): the highest ceiling at which
-# the robot averages at most 13.5 points per move in Icelandic
-DEFAULT_MAX_SCORE = 14
+# simulation (utils/warmup_simulate.py, 600 games per setting against a
+# stand-in that plays the level-20 robot's moves of at most 20 points):
+# the highest ceiling at which the robot averages at most 13.5 points
+# per move in Icelandic. 18 gave 12.6 points per move (12.9 in en_US);
+# 20 gave 13.7; no ceiling gave 20.1 (16.8 in en_US).
+DEFAULT_MAX_SCORE = 18
 
 # The opening rack of the human must hold at least one word of this
 # many letters from the level-20 robot's word list
