@@ -137,8 +137,37 @@ DEFAULT_MOVES = 5
 DEFAULT_MAX_SCORE = 20
 # The level-20 robot leaves out a larger share of its best candidates when
 # it is ahead than when it is behind. The warm-up robot leaves out the same
-# share either way, so that its play never depends on the human's score.
+# share either way.
 DEFAULT_DISCARD_BEST_RATIO = 0.25
+# Catching up. A human who plays well, or who accepts every suggested
+# word, is soon far ahead of a robot that never plays more than
+# DEFAULT_MAX_SCORE points a move, and the game is no contest. So the
+# ceiling rises with the human's lead: when the robot is to move and the
+# human leads by more than DEFAULT_CATCHUP_AFTER points, the ceiling is
+# raised by DEFAULT_CATCHUP_SHARE of the lead beyond that. With a ceiling
+# of 20, a lead of 20 and a share of one half, a lead of 60 points gives
+# a ceiling of 40. The raised ceiling is always below the lead (as long
+# as the lead it starts from is at least the ceiling and the share at
+# most one), so a move it allows narrows the gap and never takes the
+# lead; and a new player, who is seldom that far ahead, meets the robot
+# as it was.
+# The ceiling alone changes little, as the level-20 robot picks at random
+# among its 30 best candidates and leaves the best of them out. So while
+# it is catching up the robot also picks among only its
+# DEFAULT_CATCHUP_PICK_FROM best candidates within the ceiling, and
+# leaves none out. Its word list stays the level-20 robot's.
+# By simulation (utils/warmup_simulate.py, 400 games per setting, U.S.
+# English / Icelandic), the mean margin of the human over the robot at
+# the end, without catching up and with these defaults:
+#   a stand-in for a new player (moves of at most 20 points)  12 / 13   10 / 11
+#   a player who places every suggested word                  51 / 61   38 / 46
+#   the robot of the common words (level 15) as the human     42 / 58   27 / 34
+# and the share of real new players' totals ahead of the robot goes from
+# 76% to 75% / 73%. The human stand-ins win as often as before: the robot
+# narrows the gap and does not turn the game.
+DEFAULT_CATCHUP_AFTER = 20
+DEFAULT_CATCHUP_SHARE = 0.5
+DEFAULT_CATCHUP_PICK_FROM = 5
 
 # The opening rack of the human must hold at least one word of this
 # many letters from the level-20 robot's word list
@@ -172,10 +201,17 @@ HintKey = Tuple[int, int, List[Tuple[int, int]]]
 
 class RobotTuning(TypedDict, total=False):
     """Tuning of the warm-up robot. max_score is the ceiling on the
-    score of the moves it picks (None for no ceiling); the other keys
-    override the level-20 robot's own constructor arguments."""
+    score of the moves it picks (None for no ceiling); catchup_after and
+    catchup_share raise that ceiling when the human is far ahead (see
+    catchup_ceiling(); without a share there is no catching up), and
+    catchup_pick_from is then the number of its best candidates that the
+    robot picks among; the other keys override the level-20 robot's own
+    constructor arguments."""
 
     max_score: Optional[int]
+    catchup_after: int
+    catchup_share: float
+    catchup_pick_from: int
     pick_from: int
     adaptive: bool
     discard_best_ratio_winning: float
@@ -216,6 +252,9 @@ def default_settings() -> WarmupSettings:
         moves=DEFAULT_MOVES,
         robot=RobotTuning(
             max_score=DEFAULT_MAX_SCORE,
+            catchup_after=DEFAULT_CATCHUP_AFTER,
+            catchup_share=DEFAULT_CATCHUP_SHARE,
+            catchup_pick_from=DEFAULT_CATCHUP_PICK_FROM,
             discard_best_ratio_winning=DEFAULT_DISCARD_BEST_RATIO,
             discard_best_ratio_losing=DEFAULT_DISCARD_BEST_RATIO,
         ),
@@ -295,11 +334,35 @@ class AllMoves(AutoPlayer):
         return [m for m in self.candidates() if isinstance(m, Move)]
 
 
+def catchup_ceiling(
+    max_score: Optional[int],
+    lead: int,
+    after: Optional[int],
+    share: Optional[float],
+) -> Optional[int]:
+    """Return the ceiling on the score of the robot's move, given the
+    ceiling of its tuning and the human's lead in points when the robot
+    is to move (negative when the robot is ahead). The ceiling rises by
+    the given share of the lead beyond 'after' points; without a share,
+    or while the lead is no more than that, it is the tuning's own."""
+    if max_score is None or not share or after is None or lead <= after:
+        return max_score
+    return max_score + int(share * (lead - after))
+
+
+def is_catching_up(lead: int, tuning: RobotTuning) -> bool:
+    """Return True if the robot, about to move with the human leading by
+    the given number of points, is catching up under the given tuning"""
+    after = tuning.get("catchup_after")
+    return bool(tuning.get("catchup_share")) and after is not None and lead > after
+
+
 class WarmupRobot(AutoPlayer_Custom):
     """The warm-up robot: the level-20 robot's word list and way of
     choosing among candidates, with a ceiling on the score of the move
     it picks. Moves above the ceiling are simply not considered; the
-    robot does not otherwise play worse on purpose."""
+    robot does not otherwise play worse on purpose. The ceiling given is
+    the one for this move (see catchup_ceiling())."""
 
     def __init__(
         self, state: State, *, max_score: Optional[int], **kwargs: Any
@@ -576,10 +639,25 @@ class WarmupGame(Game):
         """Generate a move by the warm-up robot and register it"""
         assert self.state is not None
         tuning = self.settings["robot"]
+        # The human's lead, now that the robot is to move
+        scores = self.state.scores()
+        lead = scores[HUMAN] - scores[ROBOT]
+        kwargs = robot_kwargs(self.locale, tuning)
+        if is_catching_up(lead, tuning):
+            # Far behind: the robot also chooses among fewer of its best
+            # candidates, and leaves none of them out
+            if (pick_from := tuning.get("catchup_pick_from")) is not None:
+                kwargs["pick_from"] = pick_from
+                kwargs["adaptive"] = False
         robot = WarmupRobot(
             self.state,
-            max_score=tuning.get("max_score"),
-            **robot_kwargs(self.locale, tuning),
+            max_score=catchup_ceiling(
+                tuning.get("max_score"),
+                lead,
+                tuning.get("catchup_after"),
+                tuning.get("catchup_share"),
+            ),
+            **kwargs,
         )
         move = robot.generate_move()
         self.register_move(move)
@@ -823,6 +901,28 @@ def parse_robot_tuning(value: Any) -> RobotTuning:
             ):
                 raise ValueError("robot.max_score must be null or an integer >= 0")
             tuning["max_score"] = val
+        elif key == "catchup_after":
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise ValueError("robot.catchup_after must be an integer >= 0")
+            tuning["catchup_after"] = val
+        elif key == "catchup_share":
+            if (
+                not isinstance(val, (int, float))
+                or isinstance(val, bool)
+                or not 0.0 <= val <= 1.0
+            ):
+                raise ValueError("robot.catchup_share must be a number from 0 to 1")
+            tuning["catchup_share"] = float(val)
+        elif key == "catchup_pick_from":
+            if (
+                not isinstance(val, int)
+                or isinstance(val, bool)
+                or not 1 <= val <= _MAX_PICK_FROM
+            ):
+                raise ValueError(
+                    f"robot.catchup_pick_from must be an integer 1-{_MAX_PICK_FROM}"
+                )
+            tuning["catchup_pick_from"] = val
         elif key == "pick_from":
             if (
                 not isinstance(val, int)

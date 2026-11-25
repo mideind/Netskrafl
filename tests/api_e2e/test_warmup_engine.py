@@ -349,6 +349,144 @@ class TestRobot:
         assert autoplayers.autoplayer_for_level("is_IS", 20).kwargs["pick_from"] == 30
 
 
+def robot_moves_with_leads(game: WarmupGame) -> List[Tuple[int, int]]:
+    """Return, for each of the robot's moves, the human's lead when the
+    robot was to move, and the score of the move"""
+    assert game.state is not None
+    result: List[Tuple[int, int]] = []
+    totals = [0, 0]
+    for mt in game.moves:
+        score = mt.move.summary(game.state)[2]
+        if mt.player == ROBOT:
+            result.append((totals[HUMAN] - totals[ROBOT], score))
+        totals[mt.player] += score
+    return result
+
+
+class TestCatchingUp:
+    """The ceiling on the robot's moves rises with the human's lead"""
+
+    CATCHUP = dict(catchup_after=20, catchup_share=0.5, catchup_pick_from=5)
+
+    def test_default_settings_catch_up(self) -> None:
+        robot = warmup.default_settings()["robot"]
+        assert robot.get("catchup_after") == warmup.DEFAULT_CATCHUP_AFTER
+        assert robot.get("catchup_share") == warmup.DEFAULT_CATCHUP_SHARE
+        assert robot.get("catchup_pick_from") == warmup.DEFAULT_CATCHUP_PICK_FROM
+
+    def test_ceiling_rises_with_the_lead(self) -> None:
+        ceiling = warmup.catchup_ceiling
+        # The tuning's own ceiling up to a lead of 'after' points
+        for lead in (-30, 0, 19, 20):
+            assert ceiling(20, lead, 20, 0.5) == 20
+        # Half of the lead beyond that is added
+        assert ceiling(20, 21, 20, 0.5) == 20
+        assert ceiling(20, 22, 20, 0.5) == 21
+        assert ceiling(20, 60, 20, 0.5) == 40
+        assert ceiling(20, 120, 20, 0.5) == 70
+        assert ceiling(20, 60, 20, 1.0) == 60
+        assert ceiling(18, 60, 30, 0.25) == 25
+
+    def test_no_catching_up_without_a_share(self) -> None:
+        # As in a game started before the robot could catch up, whose
+        # token has no such fields
+        ceiling = warmup.catchup_ceiling
+        assert ceiling(20, 100, None, None) == 20
+        assert ceiling(20, 100, 20, None) == 20
+        assert ceiling(20, 100, 20, 0.0) == 20
+        assert ceiling(20, 100, None, 0.5) == 20
+        assert ceiling(None, 100, 20, 0.5) is None
+        assert not warmup.is_catching_up(100, RobotTuning(max_score=20))
+        assert not warmup.is_catching_up(100, RobotTuning(catchup_after=20))
+        assert not warmup.is_catching_up(
+            100, RobotTuning(catchup_after=20, catchup_share=0.0)
+        )
+        assert not warmup.is_catching_up(
+            20, RobotTuning(catchup_after=20, catchup_share=0.5)
+        )
+        assert warmup.is_catching_up(
+            21, RobotTuning(catchup_after=20, catchup_share=0.5)
+        )
+
+    def test_raised_ceiling_is_below_the_lead(self) -> None:
+        # With the lead it starts from at least the ceiling, and a share
+        # of at most one: a move it allows cannot take the lead
+        for share in (0.25, 0.5, 0.75):
+            for lead in range(21, 300):
+                assert warmup.catchup_ceiling(20, lead, 20, share) < lead
+        # A share of one can draw level, and no more
+        for lead in range(21, 300):
+            assert warmup.catchup_ceiling(20, lead, 20, 1.0) == lead
+
+    def test_moves_stay_within_the_ceiling_of_the_moment(self, seeded: Any) -> None:
+        raised = 0
+        for lc in ("en_US", "is_IS", "pl_PL"):
+            for n in range(8):
+                seeded(700 + n)
+                game = WarmupGame.start(lc, settings(**self.CATCHUP))
+                # The human places the suggested word in every turn
+                play(game, ["word"] * 5)
+                moves = robot_moves_with_leads(game)
+                assert len(moves) == 4
+                for lead, score in moves:
+                    ceiling = warmup.catchup_ceiling(20, lead, 20, 0.5)
+                    assert ceiling is not None
+                    assert score <= ceiling, (lc, n, lead, score)
+                    if lead > 20:
+                        # Catching up: the gap narrows, the lead is not taken
+                        assert score < lead, (lc, n, lead, score)
+                    if score > 20:
+                        raised += 1
+        # The raised ceiling was put to use in some of these games
+        assert raised > 0
+
+    def test_robot_scores_more_against_a_human_far_ahead(self, seeded: Any) -> None:
+        def robot_total(**robot: Any) -> int:
+            total = 0
+            for n in range(12):
+                seeded(800 + n)
+                game = WarmupGame.start("en_US", settings(**robot))
+                play(game, ["word"] * 5)
+                total += sum(move_scores(game, ROBOT))
+            return total
+
+        assert robot_total(**self.CATCHUP) > robot_total()
+
+    def test_a_human_who_is_not_ahead_meets_the_same_robot(self, seeded: Any) -> None:
+        # The human passes throughout: the robot is never behind, and
+        # plays the same game with and without the catching up
+        def robot_scores(**robot: Any) -> List[int]:
+            seeded(900)
+            game = WarmupGame.start("en_US", settings(**robot))
+            play(game, ["pass"] * 5)
+            return move_scores(game, ROBOT)
+
+        assert robot_scores(**self.CATCHUP) == robot_scores()
+
+    def test_tuning_fields(self) -> None:
+        parse = warmup.parse_robot_tuning
+        tuning = parse(dict(max_score=20, **self.CATCHUP))
+        assert tuning.get("catchup_after") == 20
+        assert tuning.get("catchup_share") == 0.5
+        assert tuning.get("catchup_pick_from") == 5
+        assert parse({"catchup_share": 1}).get("catchup_share") == 1.0
+        # A tuning without them is still one (a token from before)
+        assert "catchup_share" not in parse({"max_score": 20})
+        for bad in (
+            {"catchup_after": -1},
+            {"catchup_after": 2.5},
+            {"catchup_after": True},
+            {"catchup_share": -0.1},
+            {"catchup_share": 1.5},
+            {"catchup_share": "half"},
+            {"catchup_pick_from": 0},
+            {"catchup_pick_from": 1.5},
+            {"catchup_pick_from": True},
+        ):
+            with pytest.raises(ValueError):
+                parse(bad)
+
+
 class TestRebuild:
     def test_round_trip(self, seeded: Any) -> None:
         for lc in ALL_LOCALES:
