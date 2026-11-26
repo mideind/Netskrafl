@@ -447,9 +447,11 @@ def moves_api() -> ResponseType:
 
 
 @api_route("/gamestats")
-@auth_required(allow_anonymous=False, result=Error.LOGIN_REQUIRED)
+@auth_required(result=Error.LOGIN_REQUIRED)
 def gamestats_api() -> ResponseType:
     """Calculate and return statistics on a given finished game"""
+    # Open to anonymous (guest) users, as /gamestate is: a guest who can
+    # review a finished game's moves can see its statistics as well
     rq = RequestData(request)
     uuid = rq.get("game")
     game = None
