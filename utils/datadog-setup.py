@@ -71,6 +71,10 @@ RETIRED_MONITORS = [
     "Workers are restarting",
     # Now part of "A worker died or timed out"
     "A worker timed out",
+    # A percentile of the requests of ten minutes: at night that is a dozen
+    # requests, so one slow request set it off, and a few of them several
+    # times in a row. Replaced by "Many requests are slow (over 1 s)"
+    "Requests are slow (p95 over 1 s)",
 ]
 
 
@@ -131,16 +135,21 @@ def log_monitor(
     comparison: str,
     threshold: int,
     text: str,
+    distinct: str = "",
 ) -> Dict[str, Any]:
-    """A monitor on the number of log entries that match a query"""
+    """A monitor on the number of log entries that match a query, or, with
+    distinct, on the number of different values of that attribute among
+    them: the platform sometimes delivers an entry more than once, so a
+    monitor whose threshold is more than a few entries counts request ids"""
     # A quoted phrase inside the search query must have its quotes escaped
     search = f"service:{service} {query}".replace('"', '\\"')
+    rollup = f'"cardinality", "{distinct}"' if distinct else '"count"'
     return {
         "name": f"[{service}] {title}",
         "type": "log alert",
         "query": (
             f'logs("{search}").index("*")'
-            f'.rollup("count").last("{window}") {comparison} {threshold}'
+            f'.rollup({rollup}).last("{window}") {comparison} {threshold}'
         ),
         "message": f"{text}\n\n{notify}",
         "tags": [f"service:{service}", "managed-by:datadog-setup"],
@@ -156,7 +165,6 @@ def log_monitor(
 def monitors(service: str, notify: str, jobs: List[str]) -> List[Dict[str, Any]]:
     """The monitors. The thresholds are starting points: adjust them in
     this file, not in the Datadog UI, and run the program again."""
-    prefix = metric_prefix(service)
 
     def m(
         title: str, query: str, window: str, comparison: str, threshold: int, text: str
@@ -278,24 +286,28 @@ def monitors(service: str, notify: str, jobs: List[str]) -> List[Dict[str, Any]]
         )
         monitor["tags"].append(f"{NIGHTLY_TAG}:{service}")
         result.append(monitor)
-    # Latency, from the log-based distribution metric (in nanoseconds)
+    # Latency: the number of requests that took more than a second (the
+    # duration is in nanoseconds), each counted once. A number and not a
+    # percentile, because a percentile of the few requests of a quiet hour
+    # is decided by one of them. In two weeks of normal operation of both
+    # products, no ten minutes had more than 6 such requests (the nightly
+    # jobs, which take longer than a second by nature, are one or two of
+    # them); the stalls of the night of 2026-12-01 had 13 to 64 in theirs.
+    # What this cannot see is a backend that is slow for all of a quiet
+    # night, when it gets fewer than ten requests in ten minutes.
     result.append(
-        {
-            "name": f"[{service}] Requests are slow (p95 over 1 s)",
-            "type": "metric alert",
-            "query": (
-                f"percentile(last_10m):p95:{prefix}.request.duration{{*}} > 1000000000"
-            ),
-            "message": (
-                "The slowest 5% of requests took more than a second over ten "
-                f"minutes. Normal is around 0.1 s.\n\n{notify}"
-            ),
-            "tags": [f"service:{service}", "managed-by:datadog-setup"],
-            "options": {
-                "thresholds": {"critical": 1000000000},
-                "notify_no_data": False,
-            },
-        }
+        log_monitor(
+            service, notify,
+            "Many requests are slow (over 1 s)",
+            "@event:request @http.status_code:<400 @duration:>1000000000",
+            "10m", ">", 10,
+            "More than ten requests took over a second within ten minutes. "
+            "Normal is a handful a day, and a median around 0.03 s. See "
+            "which paths are slow and for how long; if the other backends "
+            "were slow in the same minutes, the cause is in the platform "
+            "and not in the application.",
+            distinct="@request_id",
+        )
     )
     return result
 
