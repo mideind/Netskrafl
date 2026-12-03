@@ -1373,8 +1373,15 @@ class User:
         # First, see if the user account already exists under the account id
         um = UserModel.fetch_account(account)
         if um is None and upgrade_from:
-            # The user probably exists as an anonymous user with the upgrade_from id
-            um = UserModel.fetch(upgrade_from)
+            # The user probably exists as an anonymous user with the upgrade_from id.
+            # Only a user record that is still anonymous is upgraded: a user that
+            # has already been upgraded keeps the anonymous-style user id, and
+            # its account must not be replaced by another one.
+            guest = UserModel.fetch(upgrade_from)
+            if guest is not None and (guest.account or "").startswith(
+                ANONYMOUS_PREFIX
+            ):
+                um = guest
         if um is not None:
             # We've seen this user account before
             # If this was an anonymous user, we need to assign a new account id
