@@ -1,9 +1,10 @@
 # Logging
 
-This document describes what the backend writes to its log in the container
-deployment, how to read it, and how it reaches the log service. On App Engine
-(explo-live, until it moves) the platform's own request log and Cloud Logging
-apply instead; the application's log calls are the same.
+This document describes what the backend writes to its log, how to read it,
+and how it reaches the log service. It applies to all three deployments,
+which are containers (`operations.md`). The forwarding app that still
+answers on App Engine for older Explo apps has App Engine's own request log
+instead.
 
 ## Why it looks the way it does
 
@@ -212,7 +213,8 @@ starts a new deployment. Do it on the staging app first.
 - **Monitors:** errors in the log; requests answered with 5xx; a scheduled
   job that failed; a nightly job that is two hours overdue with its report of
   success; a rating table that is not full or may be incomplete; a subscriber
-  refused at the paywall; a worker that died or timed out; slow requests;
+  refused at the paywall; a worker that died or timed out; more than ten
+  requests that took over a second within ten minutes;
   a start of the server that was not part of a deploy (the platform
   restarting the container); no requests logged for five minutes; the
   database not reachable.
@@ -226,7 +228,11 @@ is under way: `utils/datadog-setup.py --service <service> --mute-starts
 deploy. Do the same before changing a production app's settings, which also
 starts a new container. Monitors must also not count entries where one
 entry would do: the platform sometimes delivers a container's log to the log
-service more than once, which multiplies every count.
+service more than once, which multiplies every count. A monitor whose
+threshold is more than a few entries counts different request ids instead
+(`distinct` in the program). And a monitor must hold at the quietest hour as
+well: a percentile over the dozen requests of ten minutes at night is decided
+by one of them, which is why the monitor on slow requests counts them.
 
 Run it without `--apply` to see the definitions, with `--validate` to have
 the service check the monitor definitions without creating anything, and with
