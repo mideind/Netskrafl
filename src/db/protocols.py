@@ -1339,9 +1339,35 @@ class CompletionRepositoryProtocol(Protocol):
 APP_VERSION_ID = "app_version"
 
 
+class GuestHostDict(TypedDict, total=False):
+    """The timing settings of the guest host on the Home screen of the
+    Explo app (see guesthost.py). A missing key leaves the app's built-in
+    number in effect."""
+
+    # A short name for this set of numbers, reported with the app's analytics
+    label: str
+    # Wins over a robot before the next robot becomes the host
+    wins_to_move_up: int
+    # A subscribers' robot dares the guest at most on every this many visits
+    paid_dare_every_visits: int
+    # A game against a person is offered on every this many visits; more
+    # often once this many games are finished; and rarely once the guest
+    # has opened the sign-in and backed out this many times
+    doors_every_visits: int
+    doors_later_after_games: int
+    doors_every_visits_later: int
+    sign_in_abandons_for_rare: int
+    doors_every_visits_rare: int
+    # Away for at least this many days counts as a long absence
+    long_absence_days: int
+    # A loss by more than this many points is a heavy one
+    heavy_loss_margin: int
+
+
 class AppVersionDict(TypedDict, total=False):
     """Plain-dict form of the app version / client configuration singleton.
-    All fields are optional strings; None or a missing key means 'not set'."""
+    All fields are optional, and strings unless noted; None or a missing
+    key means 'not set'."""
 
     # Minimum version the mobile client must have to function (all platforms)
     min_supported_version: str
@@ -1358,6 +1384,8 @@ class AppVersionDict(TypedDict, total=False):
     # redirected to a new backend host without a client release
     api_url: Optional[str]
     moves_url: Optional[str]
+    # Optional timing settings of the app's guest host (a JSON object)
+    guest_host: Optional[GuestHostDict]
 
 
 class ConfigEntityProtocol(EntityProtocol, Protocol):
