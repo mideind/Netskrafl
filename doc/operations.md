@@ -246,11 +246,13 @@ the `configs` table) holds singleton documents; the one with id
 | `ios_min_supported_version`, `android_min_supported_version`, `ios_latest_version`, `android_latest_version` | Per-platform overrides, resolved by the server |
 | `api_url` | Override of the API base URL |
 | `moves_url` | Override of the moves service base URL |
+| `guest_host` | An object, not a string: timing settings of the guest host on the Explo app's Home screen (below) |
 
 Versions must look like `1.2.3`; URLs must start with `https://`; unknown
 fields are refused. `/inituser`, the call every client makes at start-up,
 returns the record as `app_version` (already resolved for the caller's
-platform) and `endpoints` (`null` unless a URL override is set). The lookup
+platform), `endpoints` (`null` unless a URL override is set) and
+`guest_host` (`null` unless settings are stored). The lookup
 is cached for 60 seconds and **fails open**: a cache or database error
 yields "no configuration", so a backend hiccup can neither force an update
 nor redirect anyone.
@@ -270,6 +272,30 @@ curl -s -X POST https://<host>/appversion \
   -H "X-Cron-Secret: <secret>" -H "Content-Type: application/json" \
   -d '{"delete": true}'
 ```
+
+**The guest host's settings.** A guest of the Explo app is met on the Home
+screen by a robot host that offers games by a few timing rules. The numbers
+of those rules are built into the app; `guest_host` replaces them without an
+app release. Every number is optional, and one that is left out keeps the
+app's own value. The fields and their limits are in `src/guesthost.py`
+(`NUMBER_LIMITS`), which mirrors the app's `src/logic/guestHostSettings.ts`.
+
+```bash
+#   added to the document that is posted to /appversion
+"guest_host": {"label": "doors-2", "doors_every_visits": 2, "wins_to_move_up": 3}
+```
+
+- A set with numbers must have a `label` (letters, digits, `_`, `.`, `-`; up
+  to 24 characters; not `default` or `remote`, which the app uses itself).
+  The app reports the label with its analytics, so give every new set of
+  numbers a new label.
+- The settings apply to every client of the backend, from the next
+  `/inituser` call of each (an app start or a sign-in). There is one set at
+  a time: results are compared between periods, not between groups of users.
+- Since a POST replaces the whole document, an update of the version
+  numbers that leaves `guest_host` out removes the settings, and the apps
+  go back to their built-in numbers.
+- An app version from before the settings existed ignores the field.
 
 **How the app treats an override** (the app repository documents it in its
 `doc/server-endpoints.md`):
