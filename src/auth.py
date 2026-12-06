@@ -792,6 +792,24 @@ def oauth_anonymous(request: Request) -> ResponseType:
     # it from properly authenticated ids
     sub = ANONYMOUS_PREFIX + firebase_key(sub)
 
+    if User.guest_account_upgraded(sub):
+        # The guest of this device has signed in with a real account, and
+        # the user record, which keeps the guest's id, now belongs to that
+        # account. Signing in as a guest again would create a new user
+        # under the same id and so reset the record: the user would lose
+        # the account, and its games would be left with a guest. The
+        # client is told to sign in with the account instead.
+        # 409 - Conflict
+        return (
+            jsonify(
+                {
+                    "status": "account_exists",
+                    "msg": "This device already has an account; sign in to it",
+                }
+            ),
+            409,
+        )
+
     # Attempt to find an associated user record in the datastore,
     # or create a fresh user record if not found.
     # Note that we have no name, e-mail or image for an anonymous user.

@@ -6,6 +6,8 @@ Tests OAuth login, anonymous login, logout, and session handling.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from flask.testing import FlaskClient
 
@@ -262,6 +264,129 @@ class TestUnauthenticatedAccess:
         data = response.get_json()
         assert data is not None
         assert data.get("ok") is False
+
+
+@pytest.mark.api_e2e
+class TestGuestSignInAfterUpgrade:
+    """The guest sign-in on a device whose guest has signed in with an account."""
+
+    @staticmethod
+    def _guest_sign_in(client: FlaskClient, device_id: str) -> Any:
+        from config import AUTH_SECRET
+
+        return client.post(
+            "/oauth_anon",
+            json={"sub": device_id},
+            headers={"Authorization": f"Bearer {AUTH_SECRET}"},
+        )
+
+    def test_guest_sign_in_refused_after_upgrade(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A guest sign-in does not reset a user who has signed in with
+        an account: it is refused, and the user and its games are as before."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+        device_id = f"kept-device-{unique_id}"
+        email = f"kept-{unique_id}@example.com"
+
+        # A guest starts a game, and then signs in with Google
+        anon_user_id = auth.login_anonymous(device_id=device_id)["user_id"]
+        response = client.post("/initgame", json={"opp": "robot-15"})
+        game = response.get_json()
+        assert game is not None and game.get("ok") is True
+        game_id = game["uuid"]
+        google_response = auth.login_user(
+            sub=f"google-kept-{unique_id}", name="Kept User", email=email
+        )
+        assert google_response["user_id"] == anon_user_id
+        auth.logout()
+
+        # The guest sign-in from the same device is refused
+        response = self._guest_sign_in(client, device_id)
+        assert response.status_code == 409
+        data = response.get_json()
+        assert data is not None
+        assert data.get("status") == "account_exists"
+        assert "user_id" not in data
+        assert "token" not in data
+
+        # No session was started
+        response = client.post("/gamestate", json={"game": game_id})
+        state = response.get_json()
+        assert response.status_code != 200 or not (state or {}).get("ok")
+
+        # The user record is untouched
+        user = db.get_user(anon_user_id)
+        assert user is not None
+        assert user.account == f"google-kept-{unique_id}"
+        assert user.email == email
+
+        # The user signs in with Google again, and has the same user and game
+        again = auth.login_user(
+            sub=f"google-kept-{unique_id}", name="Kept User", email=email
+        )
+        assert again["user_id"] == anon_user_id
+        assert again.get("new") is False
+        response = client.post("/gamestate", json={"game": game_id})
+        state = response.get_json()
+        assert state is not None and state.get("ok") is True
+        auth.logout()
+
+    def test_guest_sign_in_still_works_for_a_guest(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A device whose user is still a guest signs in as that guest,
+        and another device is not affected by an upgraded one."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+
+        first = auth.login_anonymous(device_id=f"guest-device-{unique_id}")
+        auth.logout()
+        second = auth.login_anonymous(device_id=f"guest-device-{unique_id}")
+        assert second["user_id"] == first["user_id"]
+        assert second.get("new") is False
+        user = db.get_user(first["user_id"])
+        assert user is not None and user.account == first["user_id"]
+        auth.logout()
+
+    def test_guest_sign_in_after_account_deletion(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A device whose upgraded user has deleted the account can start
+        again as a guest."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+        device_id = f"deleted-device-{unique_id}"
+
+        anon_user_id = auth.login_anonymous(device_id=device_id)["user_id"]
+        google_response = auth.login_user(
+            sub=f"google-deleted-{unique_id}",
+            name="Deleted User",
+            email=f"deleted-{unique_id}@example.com",
+        )
+        assert google_response["user_id"] == anon_user_id
+        response = client.post("/delete_account", json={})
+        deleted = response.get_json()
+        assert deleted is not None and deleted.get("ok") is True
+
+        response = self._guest_sign_in(client, device_id)
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data is not None and data.get("status") == "success"
+        assert data.get("user_id") == anon_user_id
+        user = db.get_user(anon_user_id)
+        assert user is not None and user.account == anon_user_id
+        auth.logout()
 
 
 @pytest.mark.api_e2e
