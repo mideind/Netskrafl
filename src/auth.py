@@ -84,7 +84,18 @@ FIREBASE_TRANSLATE: Mapping[int, int] = str.maketrans(
     FIREBASE_FORBIDDEN_CHARS, "_" * len(FIREBASE_FORBIDDEN_CHARS)
 )
 
-FACEBOOK_PUBLIC_KEY: Optional[str] = None
+# Facebook's public keys, for the verification of Limited Login tokens (which
+# is what the iOS apps send). Facebook replaces its signing key about once a
+# month and publishes the new key first in the key set, with the previous one
+# after it. A token names the key that it is signed with in its 'kid' header,
+# so the key is looked up by that id, and the key set is read again when a
+# token names a key that is not in it. (Until December 2026 the first key of
+# the set was kept for the life of the process, so every Limited Login was
+# refused from the day Facebook changed keys until the next restart.)
+FACEBOOK_JWKS_LIFESPAN = 24 * 60 * 60  # Seconds
+facebook_key_client = jwt.PyJWKClient(
+    FACEBOOK_JWT_ENDPOINT, lifespan=FACEBOOK_JWKS_LIFESPAN, timeout=10
+)
 
 
 # Utility function for making account IDs compatible with Firebase
@@ -113,31 +124,6 @@ def rq_get(request: Request, key: str) -> str:
     if j := request.get_json(silent=True):
         return cast(Dict[str, Any], j).get(key, "")
     return ""
-
-
-def get_facebook_public_key() -> Optional[str]:
-    """Get the public key from Facebook's JWKS endpoint"""
-    global FACEBOOK_PUBLIC_KEY
-    if FACEBOOK_PUBLIC_KEY:
-        # Already fetched successfully: re-use cached value
-        return FACEBOOK_PUBLIC_KEY
-    try:
-        response = requests.get(FACEBOOK_JWT_ENDPOINT)
-        response.raise_for_status()  # Raise an error for bad status codes
-        jwks = response.json()
-        # Extract the public key in PEM format
-        key_data = jwks["keys"][0]
-        FACEBOOK_PUBLIC_KEY = cast(  # type: ignore
-            Optional[str],
-            jwt.algorithms.RSAAlgorithm.from_jwk(key_data),  # type: ignore
-        )
-        return FACEBOOK_PUBLIC_KEY
-    except requests.exceptions.RequestException as e:
-        logging.error(f"An error occurred while fetching the public key: {e}")
-        return None  # Return None and failure status
-    except KeyError as e:
-        logging.error(f"Key error: {e}")
-        return None  # Return None and failure status
 
 
 def anonymous_session_user_id() -> Optional[str]:
@@ -382,21 +368,12 @@ def oauth_fb(request: Request) -> ResponseType:
             )
         # Validate Limited Login token
         try:
-            # Get the (cached) public key from Facebook's JWKS endpoint
-            public_key = get_facebook_public_key()
-            if not public_key:
-                return (
-                    jsonify(
-                        {
-                            "status": "invalid",
-                            "msg": "Missing Facebook public key",
-                        }
-                    ),
-                    401,
-                )
+            # Find the public key that the token is signed with,
+            # among Facebook's current keys
+            signing_key = facebook_key_client.get_signing_key_from_jwt(token)
             decoded_token = jwt.decode(
                 token,
-                public_key,
+                signing_key.key,
                 algorithms=["RS256"],
                 audience=facebook_app_id,
                 options={"verify_exp": True},
@@ -432,7 +409,21 @@ def oauth_fb(request: Request) -> ResponseType:
                 ),
                 401,
             )
-        except jwt.InvalidTokenError:
+        except jwt.exceptions.PyJWKClientError as e:
+            # Facebook's keys could not be read, or the token names a key
+            # that is not among them (as an old token kept by the app does)
+            logging.warning(f"Unable to obtain Facebook signing key: {e}")
+            return (
+                jsonify(
+                    {
+                        "status": "invalid",
+                        "msg": "Unable to obtain Facebook signing key",
+                    }
+                ),
+                401,
+            )
+        except jwt.InvalidTokenError as e:
+            logging.warning(f"Invalid Facebook limited login token: {e}")
             return (
                 jsonify(
                     {
