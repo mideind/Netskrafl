@@ -56,6 +56,11 @@ def settings(
     return WarmupSettings(moves=moves, robot=tuning, variant="w-test")
 
 
+def client_state(game: WarmupGame) -> Dict[str, Any]:
+    """Return the game state that is sent to the client, as a plain dictionary"""
+    return dict(game.human_state())
+
+
 @pytest.fixture
 def seeded(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     """Return a function that seeds the tile draws and the robot's choices"""
@@ -145,7 +150,7 @@ class TestStart:
 
     def test_players(self) -> None:
         game = WarmupGame.start("is_IS", settings())
-        state = game.human_state()
+        state = client_state(game)
         assert state["autoplayer"] == [False, True]
         assert state["userid"] == ["", None]
         assert state["nickname"][0] == ""
@@ -245,7 +250,7 @@ class TestCap:
             assert game.state.rack(HUMAN) and game.state.rack(ROBOT)
             expected = (sum(move_scores(game, HUMAN)), sum(move_scores(game, ROBOT)))
             assert game.final_scores() == expected
-            state = game.human_state()
+            state = client_state(game)
             assert tuple(state["scores"]) == expected
             # The full move list ends with the OVER entry, without adjustments
             entries = state["moves"] + state["newmoves"]
@@ -345,8 +350,9 @@ class TestRobot:
 
     def test_robot_kwargs_are_a_copy(self) -> None:
         kwargs = warmup.robot_kwargs("is_IS", RobotTuning(pick_from=3))
-        assert kwargs["pick_from"] == 3
-        assert autoplayers.autoplayer_for_level("is_IS", 20).kwargs["pick_from"] == 30
+        assert kwargs.get("pick_from") == 3
+        level_20 = autoplayers.autoplayer_for_level("is_IS", 20)
+        assert level_20.kwargs.get("pick_from") == 30
 
 
 def robot_moves_with_leads(game: WarmupGame) -> List[Tuple[int, int]]:
@@ -366,7 +372,9 @@ def robot_moves_with_leads(game: WarmupGame) -> List[Tuple[int, int]]:
 class TestCatchingUp:
     """The ceiling on the robot's moves rises with the human's lead"""
 
-    CATCHUP = dict(catchup_after=20, catchup_share=0.5, catchup_pick_from=5)
+    CATCHUP: Dict[str, Any] = dict(
+        catchup_after=20, catchup_share=0.5, catchup_pick_from=5
+    )
 
     def test_default_settings_catch_up(self) -> None:
         robot = warmup.default_settings()["robot"]
@@ -413,7 +421,8 @@ class TestCatchingUp:
         # of at most one: a move it allows cannot take the lead
         for share in (0.25, 0.5, 0.75):
             for lead in range(21, 300):
-                assert warmup.catchup_ceiling(20, lead, 20, share) < lead
+                ceiling = warmup.catchup_ceiling(20, lead, 20, share)
+                assert ceiling is not None and ceiling < lead
         # A share of one can draw level, and no more
         for lead in range(21, 300):
             assert warmup.catchup_ceiling(20, lead, 20, 1.0) == lead

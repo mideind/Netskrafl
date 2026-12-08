@@ -28,8 +28,8 @@
     the level-20 robot class with a ceiling on the score of the move it
     picks. The normal robots are not changed in any way.
 
-    The contract between the app and this module is in the app
-    repository (doc/first-game/warmup-api.md).
+    The contract between the app and this module is in
+    doc/warmup-api.md.
 
 """
 
