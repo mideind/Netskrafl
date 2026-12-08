@@ -170,7 +170,7 @@ class TestAnonymousUpgrade:
 
         # Start as anonymous
         anon_response = auth.login_anonymous(device_id=f"upgrade-device-{unique_id}")
-        anon_response["user_id"]
+        anon_user_id = anon_response["user_id"]
 
         # Now upgrade by logging in with Google (without logging out first)
         # The session still contains the anonymous user info, which triggers upgrade
@@ -183,11 +183,159 @@ class TestAnonymousUpgrade:
         # The Google user should now exist
         google_user_id = google_response["user_id"]
 
+        # The guest's user record is upgraded in place: the user id is
+        # unchanged, so that everything keyed by it (games, statistics)
+        # stays with the user
+        assert google_user_id == anon_user_id
+        assert google_response.get("new") is False
+
         # Verify the upgraded user exists in the database
         user = db.get_user(google_user_id)
         assert user is not None
         # Verify the email is correct (nickname may be processed differently)
         assert user.email == f"upgraded-{unique_id}@example.com"
+        # The record now belongs to the Google account
+        assert user.account == f"google-upgrade-{unique_id}"
+
+        auth.logout()
+
+    def test_anonymous_upgrade_after_restart(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A guest who restarts the client before signing in is upgraded
+        as well, and keeps the games played as a guest.
+
+        After a restart, the client restores the guest's session from its
+        stored Explo token via /oauth_explo, so the session's method is
+        "Explo" and not "Anonymous". The user is a guest all the same."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+
+        # Start as anonymous and begin a game against a robot
+        anon_response = auth.login_anonymous(device_id=f"restart-device-{unique_id}")
+        anon_user_id = anon_response["user_id"]
+        response = client.post("/initgame", json={"opp": "robot-15"})
+        assert response.status_code == 200
+        game = response.get_json()
+        assert game is not None and game.get("ok") is True
+        game_id = game["uuid"]
+
+        # The client is restarted: it signs in again with the Explo token
+        # that it stored at the guest sign-in. (In test mode, /oauth_explo
+        # takes the token's user id directly from the request.)
+        response = client.post(
+            "/oauth_explo", data={"sub": anon_user_id, "clientType": "web"}
+        )
+        assert response.status_code == 200
+        explo_response = response.get_json()
+        assert explo_response is not None
+        assert explo_response.get("user_id") == anon_user_id
+        with client.session_transaction() as sess:
+            assert sess["s"]["method"] == "Explo"
+
+        # Now the guest signs in with Google
+        google_response = auth.login_user(
+            sub=f"google-restart-{unique_id}",
+            name="Restarted User",
+            email=f"restarted-{unique_id}@example.com",
+        )
+
+        # The guest's user record is upgraded in place
+        assert google_response["user_id"] == anon_user_id
+        assert google_response.get("new") is False
+        user = db.get_user(anon_user_id)
+        assert user is not None
+        assert user.account == f"google-restart-{unique_id}"
+        assert user.email == f"restarted-{unique_id}@example.com"
+
+        # The game that was started as a guest is still the user's game
+        response = client.post("/gamelist", json={})
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data is not None
+        assert game_id in [g.get("uuid") for g in data.get("gamelist", [])]
+
+        auth.logout()
+
+    def test_upgraded_user_is_not_upgraded_again(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A user who has been upgraded keeps the guest's user id, but is
+        no longer anonymous: a sign-in with another account within the
+        same session must not take the user record over."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+
+        # A guest is upgraded to a Google account
+        anon_response = auth.login_anonymous(device_id=f"once-device-{unique_id}")
+        anon_user_id = anon_response["user_id"]
+        first_response = auth.login_user(
+            sub=f"google-first-{unique_id}",
+            name="First Account",
+            email=f"first-{unique_id}@example.com",
+        )
+        assert first_response["user_id"] == anon_user_id
+
+        # Another, previously unseen account signs in within the same session
+        second_response = auth.login_user(
+            sub=f"google-second-{unique_id}",
+            name="Second Account",
+            email=f"second-{unique_id}@example.com",
+        )
+
+        # It gets a user record of its own...
+        assert second_response["user_id"] != anon_user_id
+        assert second_response.get("new") is True
+        # ...and the upgraded user's record is left as it was
+        user = db.get_user(anon_user_id)
+        assert user is not None
+        assert user.account == f"google-first-{unique_id}"
+        assert user.email == f"first-{unique_id}@example.com"
+
+        auth.logout()
+
+    def test_anonymous_sign_in_to_existing_account(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        db: DatabaseVerifier,
+    ) -> None:
+        """A guest who signs in with an account that already exists
+        continues as that account's user; the guest's record is not
+        upgraded and nothing is merged."""
+        import uuid
+        unique_id = uuid.uuid4().hex[:8]
+
+        # An existing Google user
+        existing_response = auth.login_user(
+            sub=f"google-existing-{unique_id}",
+            name="Existing User",
+            email=f"existing-{unique_id}@example.com",
+        )
+        existing_user_id = existing_response["user_id"]
+        auth.logout()
+
+        # A guest on some device signs in with that Google account
+        anon_response = auth.login_anonymous(device_id=f"existing-device-{unique_id}")
+        anon_user_id = anon_response["user_id"]
+        google_response = auth.login_user(
+            sub=f"google-existing-{unique_id}",
+            name="Existing User",
+            email=f"existing-{unique_id}@example.com",
+        )
+
+        assert google_response["user_id"] == existing_user_id
+        assert existing_user_id != anon_user_id
+        # The guest's record is still a guest's
+        guest = db.get_user(anon_user_id)
+        assert guest is not None
+        assert guest.account == anon_user_id
 
         auth.logout()
 

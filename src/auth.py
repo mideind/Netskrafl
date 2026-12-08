@@ -140,6 +140,25 @@ def get_facebook_public_key() -> Optional[str]:
         return None  # Return None and failure status
 
 
+def anonymous_session_user_id() -> Optional[str]:
+    """If the current session belongs to an anonymous (guest) user, return
+    that user's id; otherwise None. A sign-in with Google, Facebook or Apple
+    that arrives within such a session upgrades the guest to a fully
+    authenticated user, who thereby keeps the guest's games and statistics.
+
+    The decision is made from the session's user id and not from the
+    method by which the session was established: a client that restores a
+    guest's session from a stored Explo token (see oauth_explo()) has a
+    session whose method is "Explo", but its user is a guest all the same.
+    User.login_by_account() verifies that the user record is in fact
+    still anonymous before upgrading it."""
+    sd = session_data()
+    if not sd:
+        return None
+    userid = sd.get("userid") or ""
+    return userid if userid.startswith(ANONYMOUS_PREFIX) else None
+
+
 def oauth2callback(request: Request) -> ResponseType:
     # Note that HTTP GETs to the /oauth2callback URL are handled in web.py,
     # this route is only for HTTP POSTs
@@ -259,12 +278,7 @@ def oauth2callback(request: Request) -> ResponseType:
             )
             # Check whether this is an upgrade of an anonymous user
             # to a fully authenticated user
-            upgrade_from: Optional[str] = None
-            sd = session_data()
-            if sd and sd.get("method") == "Anonymous":
-                # We already have a valid anonymous user session:
-                # upgrade the user to a fully authenticated user
-                upgrade_from = sd.get("userid")
+            upgrade_from = anonymous_session_user_id()
             # Attempt to find an associated user record in the datastore,
             # or create a fresh user record if not found
             uld = User.login_by_account(
@@ -493,12 +507,7 @@ def oauth_fb(request: Request) -> ResponseType:
     locale = (rq.get("locale") or DEFAULT_LOCALE).replace("-", "_")
     # Check whether this is an upgrade of an anonymous user
     # to a fully authenticated user
-    upgrade_from: Optional[str] = None
-    sd = session_data()
-    if sd and sd.get("method") == "Anonymous":
-        # We already have a valid anonymous user session:
-        # upgrade the user to a fully authenticated user
-        upgrade_from = sd.get("userid")
+    upgrade_from = anonymous_session_user_id()
     uld = User.login_by_account(
         account, name, email, image, locale=locale, upgrade_from=upgrade_from
     )
@@ -641,12 +650,7 @@ def oauth_apple(request: Request) -> ResponseType:
     account = "apple:" + firebase_key(uid)
     # Check whether this is an upgrade of an anonymous user
     # to a fully authenticated user
-    upgrade_from: Optional[str] = None
-    sd = session_data()
-    if sd and sd.get("method") == "Anonymous":
-        # We already have a valid anonymous user session:
-        # upgrade the user to a fully authenticated user
-        upgrade_from = sd.get("userid")
+    upgrade_from = anonymous_session_user_id()
     # Login or create the user in the Explo user model
     uld = User.login_by_account(
         account, name, email, image, locale=locale, upgrade_from=upgrade_from
@@ -675,7 +679,10 @@ def oauth_explo(request: Request) -> ResponseType:
     if DEV_SERVER:
         # The 'fail' parameter is used for testing purposes only.
         # If sent by the client, we respond with the error code requested.
-        fail = request.form.get("fail", "") or cast(Any, request).json.get("fail", "")
+        # (As in oauth2callback(), rq_get() looks in the form data and in
+        # the JSON body, whichever the request has; reading request.json
+        # directly rejects a form-encoded request with a 415 status.)
+        fail = rq_get(request, "fail")
         if fail:
             try:
                 fail_code = int(fail) if len(fail) <= 3 else 0
