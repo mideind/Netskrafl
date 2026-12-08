@@ -378,6 +378,40 @@ class TestGameStatsReview:
 
         auth.logout()
 
+    def test_guest_gets_stats_for_completed_game(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+    ) -> None:
+        """An anonymous (guest) user gets the statistics of a finished game,
+        as they get its state from /gamestate."""
+        auth.login_anonymous("stats-review-guest-device-001")
+
+        # Create a game against a robot that a guest may play, and finish
+        # it by resigning
+        created = client.post("/initgame", json={"opp": "robot-20"}).get_json()
+        assert created["ok"] is True, created
+        game_id = created["uuid"]
+
+        state_response = client.post("/gamestate", json={"game": game_id})
+        assert state_response.status_code == 200
+        mcount = state_response.get_json()["game"].get("num_moves", 0)
+
+        client.post(
+            "/submitmove",
+            json={"uuid": game_id, "mcount": mcount, "moves": ["rsgn"]},
+        )
+
+        # The guest is not turned away, and gets the statistics themselves
+        response = client.post("/gamestats", json={"game": game_id})
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data is not None
+        assert "scores" in data
+        assert "gamestart" in data
+
+        auth.logout()
+
 
 @pytest.mark.api_e2e
 class TestReviewPermissions:

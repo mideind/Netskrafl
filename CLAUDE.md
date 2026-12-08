@@ -133,7 +133,8 @@ If port 8080 is taken on the machine, add `SERVER_PORT=<free port>`: with
 - **movesservice.py**: Forwarding to the GoSkrafl engine (a sidecar process in
   the container)
 - **appversion.py**: The client configuration record (minimum app version,
-  endpoint overrides) that `/inituser` hands to the Explo apps
+  endpoint overrides, the guest host's settings validated by `guesthost.py`)
+  that `/inituser` hands to the Explo apps
 - **applog.py**, **maintenance.py**, **rtdb_cleanup.py**: structured logging,
   maintenance mode, and the nightly Realtime Database clean-up
 

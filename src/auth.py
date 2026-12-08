@@ -84,7 +84,18 @@ FIREBASE_TRANSLATE: Mapping[int, int] = str.maketrans(
     FIREBASE_FORBIDDEN_CHARS, "_" * len(FIREBASE_FORBIDDEN_CHARS)
 )
 
-FACEBOOK_PUBLIC_KEY: Optional[str] = None
+# Facebook's public keys, for the verification of Limited Login tokens (which
+# is what the iOS apps send). Facebook replaces its signing key about once a
+# month and publishes the new key first in the key set, with the previous one
+# after it. A token names the key that it is signed with in its 'kid' header,
+# so the key is looked up by that id, and the key set is read again when a
+# token names a key that is not in it. (Until December 2026 the first key of
+# the set was kept for the life of the process, so every Limited Login was
+# refused from the day Facebook changed keys until the next restart.)
+FACEBOOK_JWKS_LIFESPAN = 24 * 60 * 60  # Seconds
+facebook_key_client = jwt.PyJWKClient(
+    FACEBOOK_JWT_ENDPOINT, lifespan=FACEBOOK_JWKS_LIFESPAN, timeout=10
+)
 
 
 # Utility function for making account IDs compatible with Firebase
@@ -115,29 +126,23 @@ def rq_get(request: Request, key: str) -> str:
     return ""
 
 
-def get_facebook_public_key() -> Optional[str]:
-    """Get the public key from Facebook's JWKS endpoint"""
-    global FACEBOOK_PUBLIC_KEY
-    if FACEBOOK_PUBLIC_KEY:
-        # Already fetched successfully: re-use cached value
-        return FACEBOOK_PUBLIC_KEY
-    try:
-        response = requests.get(FACEBOOK_JWT_ENDPOINT)
-        response.raise_for_status()  # Raise an error for bad status codes
-        jwks = response.json()
-        # Extract the public key in PEM format
-        key_data = jwks["keys"][0]
-        FACEBOOK_PUBLIC_KEY = cast(  # type: ignore
-            Optional[str],
-            jwt.algorithms.RSAAlgorithm.from_jwk(key_data),  # type: ignore
-        )
-        return FACEBOOK_PUBLIC_KEY
-    except requests.exceptions.RequestException as e:
-        logging.error(f"An error occurred while fetching the public key: {e}")
-        return None  # Return None and failure status
-    except KeyError as e:
-        logging.error(f"Key error: {e}")
-        return None  # Return None and failure status
+def anonymous_session_user_id() -> Optional[str]:
+    """If the current session belongs to an anonymous (guest) user, return
+    that user's id; otherwise None. A sign-in with Google, Facebook or Apple
+    that arrives within such a session upgrades the guest to a fully
+    authenticated user, who thereby keeps the guest's games and statistics.
+
+    The decision is made from the session's user id and not from the
+    method by which the session was established: a client that restores a
+    guest's session from a stored Explo token (see oauth_explo()) has a
+    session whose method is "Explo", but its user is a guest all the same.
+    User.login_by_account() verifies that the user record is in fact
+    still anonymous before upgrading it."""
+    sd = session_data()
+    if not sd:
+        return None
+    userid = sd.get("userid") or ""
+    return userid if userid.startswith(ANONYMOUS_PREFIX) else None
 
 
 def oauth2callback(request: Request) -> ResponseType:
@@ -259,12 +264,7 @@ def oauth2callback(request: Request) -> ResponseType:
             )
             # Check whether this is an upgrade of an anonymous user
             # to a fully authenticated user
-            upgrade_from: Optional[str] = None
-            sd = session_data()
-            if sd and sd.get("method") == "Anonymous":
-                # We already have a valid anonymous user session:
-                # upgrade the user to a fully authenticated user
-                upgrade_from = sd.get("userid")
+            upgrade_from = anonymous_session_user_id()
             # Attempt to find an associated user record in the datastore,
             # or create a fresh user record if not found
             uld = User.login_by_account(
@@ -368,21 +368,12 @@ def oauth_fb(request: Request) -> ResponseType:
             )
         # Validate Limited Login token
         try:
-            # Get the (cached) public key from Facebook's JWKS endpoint
-            public_key = get_facebook_public_key()
-            if not public_key:
-                return (
-                    jsonify(
-                        {
-                            "status": "invalid",
-                            "msg": "Missing Facebook public key",
-                        }
-                    ),
-                    401,
-                )
+            # Find the public key that the token is signed with,
+            # among Facebook's current keys
+            signing_key = facebook_key_client.get_signing_key_from_jwt(token)
             decoded_token = jwt.decode(
                 token,
-                public_key,
+                signing_key.key,
                 algorithms=["RS256"],
                 audience=facebook_app_id,
                 options={"verify_exp": True},
@@ -418,7 +409,21 @@ def oauth_fb(request: Request) -> ResponseType:
                 ),
                 401,
             )
-        except jwt.InvalidTokenError:
+        except jwt.exceptions.PyJWKClientError as e:
+            # Facebook's keys could not be read, or the token names a key
+            # that is not among them (as an old token kept by the app does)
+            logging.warning(f"Unable to obtain Facebook signing key: {e}")
+            return (
+                jsonify(
+                    {
+                        "status": "invalid",
+                        "msg": "Unable to obtain Facebook signing key",
+                    }
+                ),
+                401,
+            )
+        except jwt.InvalidTokenError as e:
+            logging.warning(f"Invalid Facebook limited login token: {e}")
             return (
                 jsonify(
                     {
@@ -493,12 +498,7 @@ def oauth_fb(request: Request) -> ResponseType:
     locale = (rq.get("locale") or DEFAULT_LOCALE).replace("-", "_")
     # Check whether this is an upgrade of an anonymous user
     # to a fully authenticated user
-    upgrade_from: Optional[str] = None
-    sd = session_data()
-    if sd and sd.get("method") == "Anonymous":
-        # We already have a valid anonymous user session:
-        # upgrade the user to a fully authenticated user
-        upgrade_from = sd.get("userid")
+    upgrade_from = anonymous_session_user_id()
     uld = User.login_by_account(
         account, name, email, image, locale=locale, upgrade_from=upgrade_from
     )
@@ -641,12 +641,7 @@ def oauth_apple(request: Request) -> ResponseType:
     account = "apple:" + firebase_key(uid)
     # Check whether this is an upgrade of an anonymous user
     # to a fully authenticated user
-    upgrade_from: Optional[str] = None
-    sd = session_data()
-    if sd and sd.get("method") == "Anonymous":
-        # We already have a valid anonymous user session:
-        # upgrade the user to a fully authenticated user
-        upgrade_from = sd.get("userid")
+    upgrade_from = anonymous_session_user_id()
     # Login or create the user in the Explo user model
     uld = User.login_by_account(
         account, name, email, image, locale=locale, upgrade_from=upgrade_from
@@ -675,7 +670,10 @@ def oauth_explo(request: Request) -> ResponseType:
     if DEV_SERVER:
         # The 'fail' parameter is used for testing purposes only.
         # If sent by the client, we respond with the error code requested.
-        fail = request.form.get("fail", "") or cast(Any, request).json.get("fail", "")
+        # (As in oauth2callback(), rq_get() looks in the form data and in
+        # the JSON body, whichever the request has; reading request.json
+        # directly rejects a form-encoded request with a 415 status.)
+        fail = rq_get(request, "fail")
         if fail:
             try:
                 fail_code = int(fail) if len(fail) <= 3 else 0
@@ -791,6 +789,24 @@ def oauth_anonymous(request: Request) -> ResponseType:
     # Prefix the incoming device id with 'anon:' to distinguish
     # it from properly authenticated ids
     sub = ANONYMOUS_PREFIX + firebase_key(sub)
+
+    if User.guest_account_upgraded(sub):
+        # The guest of this device has signed in with a real account, and
+        # the user record, which keeps the guest's id, now belongs to that
+        # account. Signing in as a guest again would create a new user
+        # under the same id and so reset the record: the user would lose
+        # the account, and its games would be left with a guest. The
+        # client is told to sign in with the account instead.
+        # 409 - Conflict
+        return (
+            jsonify(
+                {
+                    "status": "account_exists",
+                    "msg": "This device already has an account; sign in to it",
+                }
+            ),
+            409,
+        )
 
     # Attempt to find an associated user record in the datastore,
     # or create a fresh user record if not found.

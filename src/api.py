@@ -446,9 +446,11 @@ def moves_api() -> ResponseType:
 
 
 @api_route("/gamestats")
-@auth_required(allow_anonymous=False, result=Error.LOGIN_REQUIRED)
+@auth_required(result=Error.LOGIN_REQUIRED)
 def gamestats_api() -> ResponseType:
     """Calculate and return statistics on a given finished game"""
+    # Open to anonymous (guest) users, as /gamestate is: a guest who can
+    # review a finished game's moves can see its statistics as well
     rq = RequestData(request)
     uuid = rq.get("game")
     game = None
@@ -1471,17 +1473,19 @@ def inituser_api() -> ResponseType:
     except Exception:
         return jsonify(ok=False)
 
-    # Obtain the app version requirements and optional endpoint
-    # overrides applicable to this client (fails open to None)
-    app_version, endpoints = appversion.client_config(client_type())
+    # Obtain the app version requirements, and the optional endpoint
+    # overrides and guest host settings, that are applicable to this
+    # client (fails open to None)
+    config = appversion.client_config(client_type())
 
     return jsonify(
         ok=True,
         userprefs=uf.as_dict(),
         userstats=us,
         firebase_token=token,
-        app_version=app_version,
-        endpoints=endpoints,
+        app_version=config.app_version,
+        endpoints=config.endpoints,
+        guest_host=config.guest_host,
     )
 
 
@@ -1492,7 +1496,8 @@ def appversion_api() -> ResponseType:
     Restricted to authorized scheduler/operations requests, i.e. those
     carrying a valid X-Cron-Secret header. A POST body of {"delete": true}
     removes the record; otherwise the body replaces it in full and must
-    contain at least min_supported_version and latest_version."""
+    contain at least min_supported_version and latest_version. All fields
+    are strings, except guest_host, which is an object (see guesthost.py)."""
     if not is_cron_request():
         return jsonify(ok=False, err="Restricted URL"), 403
     if request.method == "POST":

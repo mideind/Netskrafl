@@ -12,7 +12,8 @@
 
     This module manages the singleton app version / client configuration
     record, which tells mobile clients (via /inituser) which app versions
-    are supported and, optionally, which backend endpoints they should use.
+    are supported and, optionally, which backend endpoints they should use
+    and which settings they should apply.
 
     The record is a JSON document (see AppVersionDict) stored in the
     database as the ConfigModel document with id APP_VERSION_ID, and
@@ -25,13 +26,23 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Tuple, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+    cast,
+)
 
 import logging
 import re
 
 from cache import memcache
-from db.protocols import APP_VERSION_ID, AppVersionDict
+from db.protocols import APP_VERSION_ID, AppVersionDict, GuestHostDict
+from guesthost import validate_guest_host
 from skrafldb import ConfigModel
 
 
@@ -62,7 +73,14 @@ VERSION_FIELDS = frozenset(
 )
 URL_FIELDS = frozenset(("api_url", "moves_url"))
 TEXT_FIELDS = frozenset(("update_message",))
-ALL_FIELDS = VERSION_FIELDS | URL_FIELDS | TEXT_FIELDS
+# Fields that hold a JSON object, not a string, each with the function
+# that validates it: it returns (object, "") or (None, error_message),
+# and an empty object means 'not set'
+ObjectValidator = Callable[[Any], Tuple[Optional[Mapping[str, Any]], str]]
+OBJECT_FIELDS: Mapping[str, ObjectValidator] = {
+    "guest_host": validate_guest_host,
+}
+ALL_FIELDS = VERSION_FIELDS | URL_FIELDS | TEXT_FIELDS | frozenset(OBJECT_FIELDS)
 
 # Client types that have per-platform overrides
 _PLATFORMS = frozenset(("ios", "android"))
@@ -98,6 +116,13 @@ def validate_config(values: Mapping[str, Any]) -> Tuple[Optional[AppVersionDict]
             return None, f"Unknown field: {key}"
         if val is None or val == "":
             continue
+        if key in OBJECT_FIELDS:
+            obj, err = OBJECT_FIELDS[key](val)
+            if obj is None:
+                return None, err
+            if obj:
+                d[key] = obj  # type: ignore[literal-required]
+            continue
         if not isinstance(val, str):
             return None, f"Field {key} must be a string"
         val = val.strip()
@@ -127,18 +152,32 @@ def delete_config() -> None:
     memcache.delete(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
 
 
-def client_config(
-    client_type: str,
-) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]]]:
+class ClientConfig(NamedTuple):
+    """The configuration that applies to a client. Each part is None
+    if it is not set."""
+
+    # min_supported_version, latest_version and optionally update_message
+    app_version: Optional[Dict[str, str]]
+    # api_url and/or moves_url
+    endpoints: Optional[Dict[str, str]]
+    # The timing settings of the app's guest host (see guesthost.py)
+    guest_host: Optional[GuestHostDict]
+
+
+# What a client is told when there is no configuration
+NO_CLIENT_CONFIG = ClientConfig(None, None, None)
+
+
+def client_config(client_type: str) -> ClientConfig:
     """Resolve the configuration for a client of the given type
-    ('ios', 'android' or 'web'). Returns a tuple of (app_version, endpoints),
-    either of which may be None if not applicable. The app_version
-    dictionary has the keys min_supported_version, latest_version and
-    optionally update_message; the endpoints dictionary has api_url
-    and/or moves_url."""
+    ('ios', 'android' or 'web'). Returns the app_version, the endpoints
+    and the guest_host settings, each of which may be None if not
+    applicable. The app_version dictionary has the keys
+    min_supported_version, latest_version and optionally update_message;
+    the endpoints dictionary has api_url and/or moves_url."""
     d = load_config()
     if d is None:
-        return None, None
+        return NO_CLIENT_CONFIG
     platform = client_type if client_type in _PLATFORMS else ""
     min_v = d.get("min_supported_version") or ""
     latest_v = d.get("latest_version") or ""
@@ -158,5 +197,5 @@ def client_config(
         endpoints["api_url"] = api_url
     if moves_url := d.get("moves_url"):
         endpoints["moves_url"] = moves_url
-    return app_version, endpoints or None
-
+    guest_host = d.get("guest_host") or None
+    return ClientConfig(app_version, endpoints or None, guest_host)
