@@ -627,6 +627,40 @@ class DatabaseVerifier:
         """
         return self._backend.games.get_by_id(game_id)
 
+    def refresh(self) -> None:
+        """Forget what has been read so far. An entity that was read before
+        is otherwise returned as it was then, without the changes that API
+        calls have committed since."""
+        self._backend.rollback()
+
+    def get_picture(self, user_id: str) -> Optional[bytes]:
+        """Get the stored picture of a user, as it is in the database now.
+
+        Args:
+            user_id: User ID
+
+        Returns:
+            The picture (as uploaded, base64-encoded), or None
+        """
+        self.refresh()
+        # The picture is not among the attributes of the entity protocol:
+        # it is read from its column on demand
+        user: Any = self._backend.users.get_by_id(user_id)
+        return None if user is None else (user.image_blob or None)
+
+    def get_thumbnail(self, user_id: str) -> Optional[bytes]:
+        """Get the stored thumbnail of a user's picture, as it is in the
+        database now.
+
+        Args:
+            user_id: User ID
+
+        Returns:
+            The thumbnail, or None
+        """
+        self.refresh()
+        return self._backend.images.get_thumbnail(user_id)
+
 
 @pytest.fixture
 def db(pg_backend: "DatabaseBackendProtocol") -> DatabaseVerifier:

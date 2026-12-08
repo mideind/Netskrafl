@@ -1594,7 +1594,12 @@ class User:
         if not (uid := self.id()):
             return False
         self.set_inactive(True)
+        # The e-mail address is in two places: in the preferences, and in
+        # the user record itself, where the sign-in puts the address that
+        # the provider gives. A later sign-in with the same provider account
+        # finds the record by its account id and fills the address in again.
         self.set_email("")
+        self._email = ""
         self.set_full_name("")
         self.set_image("")
         self.set_location("")
@@ -1604,7 +1609,13 @@ class User:
         # Remove favorites
         # Retract issued challenges
         # Reject received challenges
+        # Delete Elo ratings and the thumbnails of the user's picture
         UserModel.delete_related_entities(uid)
+        # Erase the picture from the user record, both its address and an
+        # uploaded picture. update() leaves the picture alone on purpose, so
+        # this goes through the same call as the /image route
+        if (um := UserModel.fetch(uid)) is not None:
+            um.set_image("", None)
         # Save the updated user record and delete subscriptions/plans
         self.add_transaction("", "api", "ACCOUNT_DELETED")
         return True

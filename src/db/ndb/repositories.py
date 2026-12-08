@@ -812,6 +812,10 @@ class ImageRepository:
         """Set a user's thumbnail image."""
         skrafldb.ImageModel.set_thumbnail(user_id, image, size)
 
+    def delete_for_user(self, user_id: str) -> None:
+        """Delete all stored images (thumbnails) of a user."""
+        skrafldb.ImageModel.delete_for_user(user_id)
+
 
 class ReportRepository:
     """NDB implementation of ReportRepositoryProtocol."""

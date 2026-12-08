@@ -1630,6 +1630,13 @@ class ImageRepository:
             self._session.add(img)
         self._session.flush()
 
+    def delete_for_user(self, user_id: str) -> None:
+        """Delete all stored images (thumbnails) of a user."""
+        if not user_id:
+            return
+        self._session.execute(delete(Image).where(Image.user_id == user_id))
+        self._session.flush()
+
 
 class ReportRepository:
     """PostgreSQL implementation of ReportRepositoryProtocol."""

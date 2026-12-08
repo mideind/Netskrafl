@@ -111,7 +111,7 @@ def test_delete_user_2(client: CustomClient, u1: str, u2: str) -> None:
     assert not resp.json["favorite"]
     assert "list_favorites" not in resp.json
     assert resp.json["fullname"] == ""
-    # assert resp.json["image"] == ""
+    assert resp.json["image"] == ""
     assert resp.json["chat_disabled"]
     resp = client.post("/logout")
     assert resp.status_code == 200
