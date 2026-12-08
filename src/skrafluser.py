@@ -1358,6 +1358,20 @@ class User:
         )
 
     @classmethod
+    def guest_account_upgraded(cls, account: str) -> bool:
+        """Returns True if the user that was created for the given
+        anonymous (guest) account has since signed in with a real account.
+        A guest's user id is the same as its anonymous account id, and the
+        user keeps that id when the guest signs in with Google, Apple or
+        Facebook; only the account changes. A deleted (inactive) user does
+        not count: its device may start again as a guest."""
+        um = UserModel.fetch(account)
+        if um is None or um.inactive:
+            return False
+        current = um.account or ""
+        return bool(current) and not current.startswith(ANONYMOUS_PREFIX)
+
+    @classmethod
     def login_by_account(
         cls,
         account: str,
