@@ -316,24 +316,25 @@ class TestHint:
     def test_hint(self, client: FlaskClient) -> None:
         for lc in ("is_IS", "en_US", "nb_NO"):
             token = new_token(lc)
-            best = 0
             for mcount in (0, 2, 4):
                 data = post(client, "/warmup/hint", {"token": token})
                 assert data["ok"] is True
                 hint = data["hint"]
                 # Deterministic
                 assert post(client, "/warmup/hint", {"token": token}) == data
+                # The endpoint gives the hint of the game in the token. How
+                # the word is chosen, with its limit on the score and the
+                # exception to it, is tested in test_warmup_engine.py
+                assert hint == warmup.find_hint(warmup.game_from_token(token))
                 if hint is None:
                     reply = play_move(client, token, ["pass"], mcount)
                 else:
                     assert 3 <= len(hint["word"]) <= 6
                     assert len(hint["moves"]) >= 2
                     assert all("=" in m and "?" not in m for m in hint["moves"])
-                    assert hint["score"] <= max(12, 1.5 * best)
                     # The moves are accepted for the score given
                     reply = play_move(client, token, hint["moves"], mcount)
                     assert reply["newmoves"][0][1][2] == hint["score"]
-                    best = max(best, hint["score"])
                 token = reply["token"]
 
     def test_no_hint_when_over(self, client: FlaskClient) -> None:
@@ -693,7 +694,14 @@ class TestStart:
         assert {d: flow_of(client, d) for d in devices} != first
 
     def test_settings_from_config(self, client: FlaskClient, configure: ConfigSetter) -> None:
-        configure(enabled=True, percent=100, moves=3, robot={"max_score": 9})
+        # Catching up is turned off: it raises the ceiling when the human
+        # is far ahead, and the ceiling is what is checked below
+        configure(
+            enabled=True,
+            percent=100,
+            moves=3,
+            robot={"max_score": 9, "catchup_share": 0},
+        )
         _, data = start(client, "warmup-test-device-settings", locale="en_GB")
         assert data["warmup"] == {"made": 0, "total": 3, "robot_level": 20}
         token = data["token"]
