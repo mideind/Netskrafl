@@ -50,6 +50,7 @@ from flask import Flask
 from flask.testing import FlaskClient
 
 if TYPE_CHECKING:
+    from sqlalchemy.orm import Session, sessionmaker
     from src.db.protocols import DatabaseBackendProtocol
 
 # UTC timezone constant
@@ -101,13 +102,31 @@ def _reset_postgresql_tables() -> Iterator[None]:
 
 
 @pytest.fixture(scope="session")
-def pg_backend(_reset_postgresql_tables: None) -> Iterator["DatabaseBackendProtocol"]:
-    """Session-scoped PostgreSQL backend for database verification."""
+def pg_session_factory(_reset_postgresql_tables: None) -> Iterator["sessionmaker[Session]"]:
+    """Session-scoped factory of database sessions on the test database,
+    with an engine and a connection pool of its own (not the app's)."""
+    from sqlalchemy.orm import sessionmaker
     from src.db.config import get_config, DEFAULT_TEST_DATABASE_URL
-    from src.db.postgresql import PostgreSQLBackend
+    from src.db.postgresql.connection import create_db_engine
 
     url = get_config().get_database_url(DEFAULT_TEST_DATABASE_URL)
-    db = PostgreSQLBackend(database_url=url)
+    engine = create_db_engine(url)
+    yield sessionmaker(bind=engine, expire_on_commit=False)
+    engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def pg_backend(
+    pg_session_factory: "sessionmaker[Session]",
+) -> Iterator["DatabaseBackendProtocol"]:
+    """Session-scoped PostgreSQL backend, for tests that write to the
+    database directly. It has one database session for the whole test run,
+    so a test that writes through it must commit before it calls the API.
+    To check what the database holds, use the db fixture instead: this
+    backend returns an entity it has read before as it was then."""
+    from src.db.postgresql import PostgreSQLBackend
+
+    db = PostgreSQLBackend(session_factory=pg_session_factory)
     yield db
     db.close()
 
@@ -600,38 +619,61 @@ class DatabaseVerifier:
 
     This class provides methods to verify database state after API operations.
     It uses the PostgreSQL backend directly for queries.
+
+    Every read is made in a database session of its own, opened for that read
+    and closed after it. A read therefore gives the committed state of the
+    database at that moment, and it cannot disturb anything else: the
+    session-wide backend that tests may write through (pg_backend) is not
+    involved, so nothing that a test has written there is rolled back or
+    expired, and no session is left open between reads.
+
+    The entities returned are detached from their session: the columns that
+    were loaded can be read, but a column that is loaded on demand (the
+    user's picture) or a related entity cannot, and nothing can be written
+    through them. Read such values with a method of this class.
     """
 
-    def __init__(self, backend: "DatabaseBackendProtocol"):
-        self._backend = backend
+    def __init__(self, session_factory: "sessionmaker[Session]"):
+        self._session_factory = session_factory
+
+    @contextmanager
+    def _reader(self) -> Iterator["DatabaseBackendProtocol"]:
+        """A backend with a new session of its own, for one read"""
+        from src.db.postgresql import PostgreSQLBackend
+
+        reader = PostgreSQLBackend(session_factory=self._session_factory)
+        try:
+            yield reader
+        finally:
+            # Ends the reader's own (read-only) transaction and returns
+            # its connection to the pool
+            reader.close()
 
     def get_user(self, user_id: str) -> Any:
-        """Get a user entity for custom assertions.
+        """Get a user entity for custom assertions, as it is in the
+        database now.
 
         Args:
             user_id: User ID
 
         Returns:
-            User entity or None
+            User entity (detached) or None
         """
-        return self._backend.users.get_by_id(user_id)
+        with self._reader() as reader:
+            return reader.users.get_by_id(user_id)
 
     def get_game(self, game_id: str) -> Any:
-        """Get a game entity for custom assertions.
+        """Get a game entity for custom assertions, as it is in the
+        database now.
 
         Args:
             game_id: Game UUID
 
         Returns:
-            Game entity or None
+            Game entity (detached) or None
         """
-        return self._backend.games.get_by_id(game_id)
-
-    def refresh(self) -> None:
-        """Forget what has been read so far. An entity that was read before
-        is otherwise returned as it was then, without the changes that API
-        calls have committed since."""
-        self._backend.rollback()
+        with self._reader() as reader:
+            return reader.games.get_by_id(game_id)
 
     def get_picture(self, user_id: str) -> Optional[bytes]:
         """Get the stored picture of a user, as it is in the database now.
@@ -642,11 +684,12 @@ class DatabaseVerifier:
         Returns:
             The picture (as uploaded, base64-encoded), or None
         """
-        self.refresh()
-        # The picture is not among the attributes of the entity protocol:
-        # it is read from its column on demand
-        user: Any = self._backend.users.get_by_id(user_id)
-        return None if user is None else (user.image_blob or None)
+        with self._reader() as reader:
+            # The picture is not among the attributes of the entity
+            # protocol: it is read from its column on demand, which needs
+            # the session to be open
+            user: Any = reader.users.get_by_id(user_id)
+            return None if user is None else (user.image_blob or None)
 
     def get_thumbnail(self, user_id: str) -> Optional[bytes]:
         """Get the stored thumbnail of a user's picture, as it is in the
@@ -658,14 +701,14 @@ class DatabaseVerifier:
         Returns:
             The thumbnail, or None
         """
-        self.refresh()
-        return self._backend.images.get_thumbnail(user_id)
+        with self._reader() as reader:
+            return reader.images.get_thumbnail(user_id)
 
 
 @pytest.fixture
-def db(pg_backend: "DatabaseBackendProtocol") -> DatabaseVerifier:
+def db(pg_session_factory: "sessionmaker[Session]") -> DatabaseVerifier:
     """Direct database access for state verification."""
-    return DatabaseVerifier(pg_backend)
+    return DatabaseVerifier(pg_session_factory)
 
 
 # =============================================================================

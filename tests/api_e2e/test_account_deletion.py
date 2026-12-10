@@ -119,7 +119,6 @@ class TestAccountDeletion:
         user_id = login["user_id"]
         _upload_picture(client)
 
-        db.refresh()
         user = db.get_user(user_id)
         assert user is not None
         nickname = user.nickname
@@ -131,7 +130,6 @@ class TestAccountDeletion:
 
         _delete_account(client)
 
-        db.refresh()
         user = db.get_user(user_id)
         assert user is not None
         assert user.inactive
@@ -159,14 +157,12 @@ class TestAccountDeletion:
             email=f"address-{unique}@example.com",
         )
         user_id = login["user_id"]
-        db.refresh()
         user = db.get_user(user_id)
         assert user is not None
         assert user.image.startswith("https://")
 
         _delete_account(client)
 
-        db.refresh()
         user = db.get_user(user_id)
         assert user is not None
         assert not user.image
@@ -252,7 +248,6 @@ class TestAccountDeletion:
         login = auth.login_user(sub=sub, name=name, email=email)
         assert login["user_id"] == user_id
         assert login.get("status") == "success"
-        db.refresh()
         user = db.get_user(user_id)
         assert user is not None
         assert not user.inactive
