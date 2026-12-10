@@ -40,6 +40,8 @@ class TestDatabaseVerifier:
         uid = r["user_id"]
         before = db.get_user(uid)
         assert before is not None and before.email == "fresh@example.com"
+        digests = db.table_digests()
+        assert db.table_digests() == digests
 
         user = pg_backend.users.get_by_id(uid)
         assert user is not None
@@ -48,6 +50,9 @@ class TestDatabaseVerifier:
 
         after = db.get_user(uid)
         assert after is not None and after.email == "changed@example.com"
+        # Only the table that was written to has another digest
+        changed = db.table_digests()
+        assert {name for name in digests if changed[name] != digests[name]} == {"users"}
         # The entity read first is a copy that nothing updates
         assert before.email == "fresh@example.com"
 
@@ -72,6 +77,7 @@ class TestDatabaseVerifier:
             assert seen is not None and seen.email == "pending@example.com"
             assert db.get_picture(uid) is None
             assert db.get_thumbnail(uid) is None
+            digests = db.table_digests()
             assert db.get_game("00000000-0000-0000-0000-000000000000") is None
             # The pending write is still there, and can be committed
             assert user.email == "uncommitted@example.com"
@@ -81,4 +87,5 @@ class TestDatabaseVerifier:
             pg_backend.rollback()
         seen = db.get_user(uid)
         assert seen is not None and seen.email == "uncommitted@example.com"
+        assert db.table_digests()["users"] != digests["users"]
 

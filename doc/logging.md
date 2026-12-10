@@ -110,6 +110,14 @@ the PostgreSQL login bug of November 2026 left behind, invisibly at the time.
 token claimed (`token_plan`) and what the user ended up with (`friend`,
 `has_paid`), so that a subscription that does not take effect shows here.
 
+### `event: warmup_start`: a new device asks whether it gets the warm-up game
+
+One entry per `/warmup/start` call (`src/warmup.py`), with `flow` (`warmup`
+or `classic`), `reason` (`assigned`, `replay`, `forced`; `off`,
+`has_account`, `locale`, `not_selected`), `variant`, `locale`, `client_type`
+and `client_version`. This is what shows how a rollout is going. The device
+id is not logged, and these calls have no user.
+
 ### `event: job`: the result of a scheduled job
 
 Each job ends with one entry, from `log_job()`:

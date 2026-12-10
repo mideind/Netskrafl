@@ -159,6 +159,9 @@ class AutoPlayerKwargs(TypedDict, total=False):
     # candidate moves before selecting a move from the other (bottom) half.
     discard_best_ratio_winning: float
     discard_best_ratio_losing: float
+    # A ceiling on the score of the move that the robot picks: moves that
+    # score more are not considered. None, or absent, for no ceiling.
+    max_score: Optional[int]
 
 
 class Square:
@@ -877,6 +880,11 @@ class AutoPlayer:
         # Return the top candidates
         return sorted_candidates[0:max_number]
 
+    def _first_move_is_vertical(self) -> bool:
+        """Choose the orientation of the candidates for the first move
+        of a game: at random"""
+        return random.choice((False, True))
+
     def _generate_candidates(self) -> None:
         """ Generate a fresh candidate list """
 
@@ -893,22 +901,17 @@ class AutoPlayer:
 
         if self._board.is_empty():
             # Special case for first move: must pass through the starting
-            # square, which is an anchor. We choose randomly to find either
-            # horizontal or vertical moves. The move lists for both directions
-            # are identical, apart from the symmetrical reflection of the coordinates.
+            # square, which is an anchor. We find either horizontal or
+            # vertical moves. The move lists for both directions are
+            # identical, apart from the symmetrical reflection of the coordinates.
             ssq_row, ssq_col = self.board().start_square
-            if random.choice((False, True)):
-                # Vertical move
-                axis = self._axis_from_column(ssq_col)
-                axis.init_crosschecks()
-                # Mark the starting anchor
-                axis.mark_anchor(ssq_row)
+            if self._first_move_is_vertical():
+                axis, anchor = self._axis_from_column(ssq_col), ssq_row
             else:
-                # Horizontal move
-                axis = self._axis_from_row(ssq_row)
-                axis.init_crosschecks()
-                # Mark the starting anchor
-                axis.mark_anchor(ssq_col)
+                axis, anchor = self._axis_from_row(ssq_row), ssq_col
+            axis.init_crosschecks()
+            # Mark the starting anchor
+            axis.mark_anchor(anchor)
             axis.generate_moves(lpn)
         else:
             # Normal move: go through all 15 (row) + 15 (column) axes and generate
@@ -1060,7 +1063,8 @@ class AutoPlayer:
 class AutoPlayer_Custom(AutoPlayer):
 
     """This subclass of AutoPlayer only plays words
-    from a particular vocabulary, if given"""
+    from a particular vocabulary, if given, and only moves
+    that score no more than a particular ceiling, if given"""
 
     def __init__(self, robot_level: int, state: State, **kwargs: Any) -> None:
         super().__init__(robot_level, state)
@@ -1079,15 +1083,27 @@ class AutoPlayer_Custom(AutoPlayer):
         # Ratio of best moves to cut off from the top of the candidate list
         self.discard_best_ratio_winning = args.get("discard_best_ratio_winning", 0.0)
         self.discard_best_ratio_losing = args.get("discard_best_ratio_losing", 0.0)
+        # The ceiling on the score of the move picked, if any
+        self.max_score: Optional[int] = args.get("max_score")
         # Find out whether the robot presently has a higher score than the human
         scores = state.scores()
         p = state.player_to_move()
         self.winning = scores[p] > scores[1 - p]
 
+    def _find_best_move(self, depth: int) -> Optional[MoveBase]:
+        """ Analyze the list of candidate moves and pick one """
+        if self.max_score is not None and len(self._candidates) == 1:
+            # A robot with a ceiling does not play its only legal move
+            # without further complication, as the base class does:
+            # the move must be within the ceiling like any other
+            return self._pick_candidate(self._score_candidates())
+        return super()._find_best_move(depth)
+
     def _pick_candidate(self, scored_candidates: MoveList) -> Optional[MoveBase]:
-        """ From a sorted list of >1 scored candidates, pick a move to make """
+        """ From a sorted list of scored candidates, pick a move to make """
         # Custom dictionary
         vocab = self.vocab
+        max_score = self.max_score
         pick_from = self.pick_from
         playable_candidates: MoveList = []
         num_candidates = len(scored_candidates)
@@ -1101,7 +1117,10 @@ class AutoPlayer_Custom(AutoPlayer):
             # We assume that m is a normal tile move
             assert isinstance(m, Move)
             w = m.word()  # The principal word being played
-            if len(w) == 2 or vocab is None or w in vocab:
+            if max_score is not None and score > max_score:
+                # Above the ceiling: not considered
+                pass
+            elif len(w) == 2 or vocab is None or w in vocab:
                 # This one is playable - but we still won't put it on
                 # the candidate list if has the same score as the
                 # first (top-scoring) playable word
@@ -1138,6 +1157,29 @@ class AutoPlayer_Custom(AutoPlayer):
             cut = 0
         # Pick a move at random from the playable list
         return random.choice(playable_candidates[cut:]).move
+
+
+class MoveGenerator(AutoPlayer):
+
+    """Generates every legal tile move for the player to move, in a
+    reproducible way: on the empty board, the moves are always the
+    horizontal ones through the start square, where the robots choose
+    an orientation at random. (The board is symmetric, so the vertical
+    moves are the same moves reflected.) For uses that must not depend
+    on chance, such as a suggestion that should be the same every time
+    it is asked for."""
+
+    def __init__(self, state: State) -> None:
+        super().__init__(0, state)
+
+    def _first_move_is_vertical(self) -> bool:
+        """ Always horizontal """
+        return False
+
+    def all_moves(self) -> List[Move]:
+        """ Return all legal tile moves for the player to move """
+        self._generate_candidates()
+        return [m for m in self._candidates if isinstance(m, Move)]
 
 
 class AutoPlayer_MiniMax(AutoPlayer):

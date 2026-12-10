@@ -704,6 +704,37 @@ class DatabaseVerifier:
         with self._reader() as reader:
             return reader.images.get_thumbnail(user_id)
 
+    def table_digests(self) -> Dict[str, Tuple[int, str]]:
+        """Return the row count and a digest of the contents of every table
+        in the database, so that a test can assert that nothing at all was
+        written (no row created, changed or deleted) by some operations.
+
+        Returns:
+            Dict of table name to (row count, MD5 of all rows)
+        """
+        from sqlalchemy import text
+
+        result: Dict[str, Tuple[int, str]] = {}
+        # A session of its own, as for the other reads of this class
+        with self._session_factory() as session:
+            tables = session.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
+                    "ORDER BY table_name"
+                )
+            ).scalars().all()
+            for table in tables:
+                # The table names come from the database itself
+                count, digest = session.execute(
+                    text(
+                        f"SELECT count(*), md5(coalesce(string_agg(t::text, ',' "
+                        f"ORDER BY t::text), '')) FROM \"{table}\" t"
+                    )
+                ).one()
+                result[table] = (int(count), str(digest))
+        return result
+
 
 @pytest.fixture
 def db(pg_session_factory: "sessionmaker[Session]") -> DatabaseVerifier:

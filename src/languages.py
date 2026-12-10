@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from typing import (
     Dict,
+    FrozenSet,
     List,
     Mapping,
     Optional,
@@ -715,6 +716,18 @@ ALPHABETS: Dict[str, Alphabet] = {
     # Everything else presently defaults to IcelandicAlphabet
 }
 
+# Mapping of locale code to the vowels of its alphabet
+
+VOWELS: Dict[str, FrozenSet[str]] = {
+    "is": frozenset("aáeéiíoóuúyýæö"),
+    "en": frozenset("aeiou"),
+    "pl": frozenset("aąeęioóuy"),
+    "no": frozenset("aäeioöuüyæøå"),
+    "nb": frozenset("aäeioöuüyæøå"),
+    "nn": frozenset("aäeioöuüyæøå"),
+    # Everything else presently defaults to the English vowels
+}
+
 # Mapping of locale code to (main) vocabulary
 
 VOCABULARIES: Dict[str, str] = {
@@ -867,6 +880,11 @@ def dget(d: Mapping[str, _T], key: str, default: Optional[_T] = None) -> Optiona
 def alphabet_for_locale(lc: str) -> Alphabet:
     """Return the Alphabet for the given locale"""
     return dget(ALPHABETS, lc, default_locale.alphabet)
+
+
+def vowels_for_locale(lc: str) -> FrozenSet[str]:
+    """Return the vowels of the alphabet of the given locale"""
+    return dget(VOWELS, lc, VOWELS["en"])
 
 
 def tileset_for_locale(lc: str) -> Type[TileSet]:
