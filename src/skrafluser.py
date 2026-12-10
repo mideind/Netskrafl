@@ -1045,7 +1045,10 @@ class User:
         return set(ReportModel.list_reported_by(sid))
 
     def block(self, destuser_id: str) -> bool:
-        """Add an A-blocks-B relation between this user and the destuser"""
+        """Add an A-blocks-B relation between this user and the destuser.
+        The operation is idempotent: it returns True if this user is
+        blocking the destuser after the call, which is also the case
+        when the block was already there."""
         if not destuser_id:
             return False
         sid = self.id()

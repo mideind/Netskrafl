@@ -445,11 +445,59 @@ class TestBlockUser:
         response = client.post(
             "/blockuser",
             json={
-                "destuser": target_id,
+                "blocked": target_id,
                 "action": "add",
             },
         )
         assert response.status_code == 200
+        assert response.get_json() == {"ok": True}
+
+        # The target's profile shows the block
+        stats = client.post("/userstats", json={"user": target_id}).get_json()
+        assert stats["result"] == 0
+        assert stats["blocked"] is True
+
+        auth.logout()
+
+    def test_block_user_twice(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+    ) -> None:
+        """Blocking is idempotent: a repeated block is answered like the
+        first one, and one unblock undoes it."""
+        target_id = auth.login_user(
+            sub="block-twice-target-001",
+            name="Block Twice Target",
+            email="blocktwicetarget@example.com",
+        )["user_id"]
+        auth.logout()
+        blocker_id = auth.login_user(
+            sub="block-twice-001",
+            name="Block Twice",
+            email="blocktwice@example.com",
+        )["user_id"]
+
+        for _ in range(3):
+            response = client.post("/blockuser", json={"blocked": target_id})
+            assert response.status_code == 200
+            assert response.get_json() == {"ok": True}
+
+        # Blocked, and listed once in the blocker's own profile
+        stats = client.post("/userstats", json={"user": target_id}).get_json()
+        assert stats["blocked"] is True
+        own = client.post("/userstats", json={"user": blocker_id}).get_json()
+        assert [b["uid"] for b in own["list_blocked"]] == [target_id]
+
+        # One unblock removes the block
+        response = client.post(
+            "/blockuser", json={"blocked": target_id, "action": "delete"}
+        )
+        assert response.get_json() == {"ok": True}
+        stats = client.post("/userstats", json={"user": target_id}).get_json()
+        assert stats["blocked"] is False
+        own = client.post("/userstats", json={"user": blocker_id}).get_json()
+        assert own["list_blocked"] == []
 
         auth.logout()
 
@@ -481,22 +529,26 @@ class TestBlockUser:
         )
 
         # Block first
-        client.post(
+        response = client.post(
             "/blockuser",
             json={
-                "destuser": target_id,
+                "blocked": target_id,
                 "action": "add",
             },
         )
+        assert response.get_json() == {"ok": True}
 
         # Then unblock
         response = client.post(
             "/blockuser",
             json={
-                "destuser": target_id,
+                "blocked": target_id,
                 "action": "delete",
             },
         )
         assert response.status_code == 200
+        assert response.get_json() == {"ok": True}
+        stats = client.post("/userstats", json={"user": target_id}).get_json()
+        assert stats["blocked"] is False
 
         auth.logout()
