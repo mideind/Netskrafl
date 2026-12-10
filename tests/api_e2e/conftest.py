@@ -714,26 +714,25 @@ class DatabaseVerifier:
         """
         from sqlalchemy import text
 
-        session = self._backend._session  # type: ignore[attr-defined]
-        tables = session.execute(
-            text(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
-                "ORDER BY table_name"
-            )
-        ).scalars().all()
         result: Dict[str, Tuple[int, str]] = {}
-        for table in tables:
-            # The table names come from the database itself
-            count, digest = session.execute(
+        # A session of its own, as for the other reads of this class
+        with self._session_factory() as session:
+            tables = session.execute(
                 text(
-                    f"SELECT count(*), md5(coalesce(string_agg(t::text, ',' "
-                    f"ORDER BY t::text), '')) FROM \"{table}\" t"
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
+                    "ORDER BY table_name"
                 )
-            ).one()
-            result[table] = (int(count), str(digest))
-        # End the read-only transaction, so that later reads see new commits
-        session.rollback()
+            ).scalars().all()
+            for table in tables:
+                # The table names come from the database itself
+                count, digest = session.execute(
+                    text(
+                        f"SELECT count(*), md5(coalesce(string_agg(t::text, ',' "
+                        f"ORDER BY t::text), '')) FROM \"{table}\" t"
+                    )
+                ).one()
+                result[table] = (int(count), str(digest))
         return result
 
 
