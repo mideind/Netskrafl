@@ -886,6 +886,9 @@ class UserModel(Model["UserModel"]):
         ChallengeModel.delete_user(user_id)
         # Delete Elo ratings for this user
         EloModel.delete_for_user(user_id)
+        # Delete the thumbnails of the user's picture. The picture itself
+        # is in the user entity: see User.delete_account()
+        ImageModel.delete_for_user(user_id)
         # Intentionally, we do not delete blocks, neither issued nor received
         # Same goes for reports, both of and by this user
         # We also do not delete stats, since other users will want to see them
@@ -1236,6 +1239,15 @@ class ImageModel(Model["ImageModel"]):
         # Otherwise, create a new thumbnail entity
         im = cls(user=k, fmt=fmt, image=image)
         im.put()
+
+    @classmethod
+    def delete_for_user(cls, uid: str) -> None:
+        """Delete all stored images (thumbnails) of a user"""
+        if not uid:
+            return
+        k: Key[UserModel] = Key(UserModel, uid)
+        q = cls.query(ImageModel.user == k)  # type: ignore
+        delete_multi(q.iter(keys_only=True))
 
 
 class GameModelFuture(Future["GameModel"]):

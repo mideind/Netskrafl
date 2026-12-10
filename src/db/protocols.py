@@ -1260,6 +1260,10 @@ class ImageRepositoryProtocol(Protocol):
         """Set a user's thumbnail image."""
         ...
 
+    def delete_for_user(self, user_id: str) -> None:
+        """Delete all stored images (thumbnails) of a user."""
+        ...
+
 
 class ReportRepositoryProtocol(Protocol):
     """Protocol for Report repository operations."""

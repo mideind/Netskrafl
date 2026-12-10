@@ -139,3 +139,23 @@ class TestImageRepository:
         loaded = backend.images.get_thumbnail(user_id)
 
         assert loaded == test_image
+
+    def test_delete_for_user(self, backend: "DatabaseBackendProtocol") -> None:
+        """Deleting a user's images removes the thumbnails of every size,
+        and leaves those of other users alone."""
+        user_id = "image-user-1"
+        other_id = "image-user-2"
+        backend.images.set_thumbnail(user_id, self._create_test_image(150), 384)
+        backend.images.set_thumbnail(user_id, self._create_test_image(250), 512)
+        other_image = self._create_test_image(120)
+        backend.images.set_thumbnail(other_id, other_image, 384)
+
+        backend.images.delete_for_user(user_id)
+
+        assert backend.images.get_thumbnail(user_id, 384) is None
+        assert backend.images.get_thumbnail(user_id, 512) is None
+        assert backend.images.get_thumbnail(other_id, 384) == other_image
+
+        # Deleting again, or for a user who has none, is not an error
+        backend.images.delete_for_user(user_id)
+        backend.images.delete_for_user("nonexistent-user-xyz")
