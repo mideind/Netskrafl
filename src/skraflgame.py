@@ -65,14 +65,10 @@ from skraflmechanics import (
     Board,
     Rack,
     MoveBase,
-    Move,
-    PassMove,
-    ExchangeMove,
-    ChallengeMove,
     ResponseMove,
-    ResignMove,
     MoveSummaryTuple,
     SummaryTuple,
+    move_from_summary,
 )
 from skraflplayer import AutoPlayer
 from movesservice import best_moves_from_service
@@ -247,13 +243,7 @@ class Game:
         # If either player0_id or player1_id is None,
         # this is a human-vs-autoplayer game
         self.player_ids = [player0_id, player1_id]
-        self.state = State(
-            drawtiles=True,
-            tileset=self.tileset,
-            manual_wordcheck=self.manual_wordcheck(),
-            locale=self.locale,
-            board_type=self.board_type,
-        )
+        self.state = self._new_state(drawtiles=True)
         self.initial_racks[0] = self.state.rack(0)
         self.initial_racks[1] = self.state.rack(1)
         self.robot_level = robot_level
@@ -378,13 +368,7 @@ class Game:
             set_game_locale(game.locale)
 
         # Initialize a fresh, empty state with no tiles drawn into the racks
-        game.state = State(
-            drawtiles=False,
-            manual_wordcheck=game.manual_wordcheck(),
-            tileset=game.tileset,
-            locale=game.locale,
-            board_type=game.board_type,
-        )
+        game.state = game._new_state()
 
         # Load the initial racks
         game.initial_racks[0] = gm.irack0
@@ -398,53 +382,12 @@ class Game:
         now = datetime.now(UTC)
 
         for mm in gm.moves:
-            m: Optional[MoveBase] = None
-
-            if mm.coord:
-                # Normal tile move: A15 = horizontal, 15A = vertical, and the
-                # tiles string may contain blanks ('?') followed by their meaning
-                if mm.tiles:
-                    m = Move.from_summary(game.state.board(), mm.coord, mm.tiles)
-
-            elif not mm.tiles:
-                # Degenerate (error) case: this game is stored incorrectly
-                # in the NDB datastore. Probably an artifact of the move to
-                # Google Cloud NDB.
-                pass
-
-            elif mm.tiles[0:4] == "EXCH":
-                # Exchange move
-                m = ExchangeMove(mm.tiles[5:])
-
-            elif mm.tiles == "PASS":
-                # Pass move
-                m = PassMove()
-
-            elif mm.tiles == "RSGN":
-                # Game resigned
-                m = ResignMove(-mm.score)
-
-            elif mm.tiles == "CHALL":
-                # Last move challenged
-                m = ChallengeMove()
-
-            elif mm.tiles == "RESP":
-                # Response to challenge
-                m = ResponseMove(mm.score)
-
+            m = move_from_summary(game.state.board(), mm.coord, mm.tiles, mm.score)
             if m is None:
                 # Something is wrong: mark the game as erroneous
                 game._erroneous = True
             else:
-                # Do a "shallow apply" of the move, which updates
-                # the board and internal state variables but does
-                # not modify the bag or the racks
-                game.state.apply_move(m, shallow=True)
-                # Append to the move history
-                game.moves.append(
-                    MoveTuple(player, m, mm.rack or "", mm.timestamp or now)
-                )
-                game.state.set_rack(player, mm.rack or "")
+                game._replay_move(player, m, mm.rack or "", mm.timestamp or now)
 
             player = 1 - player
 
@@ -952,6 +895,39 @@ class Game:
         self.moves.append(mt)
         self.last_move = None  # No response move yet
 
+    def register_if_legal(self, move: MoveBase, validate: bool) -> Tuple[int, str]:
+        """Check an incoming move from a client and register it if it is
+        legal. Returns Error.LEGAL and an empty string, or the error code
+        of the refusal and its message, if any."""
+        err = self.check_legality(move, validate)
+        msg = ""
+        if isinstance(err, tuple):
+            err, msg = err
+        if err == Error.LEGAL:
+            self.register_move(move)
+        return err, msg
+
+    def respond_to_move(self, move: MoveBase) -> bool:
+        """After a move by a player has been registered: if the game is
+        not over, let a robot opponent make its move, or respond to a
+        challenge; if it is over, tally the final score. Returns True if
+        the game is over. The game is not stored."""
+        is_over = self.is_over()
+        if not is_over:
+            if self.player_id_to_move() is None:
+                # Generate an autoplayer move in response
+                # (can be a bit time consuming if rack has one or two blank tiles)
+                self.autoplayer_move()
+                is_over = self.is_over()  # State may change during autoplayer_move()
+            elif move.needs_response_move:
+                # Challenge move: generate a response move
+                self.response_move()
+                is_over = self.is_over()  # State may change during response_move()
+        if is_over:
+            # If the game is now over, tally the final score
+            self.finalize_score()
+        return is_over
+
     def autoplayer_move(self) -> None:
         """Generate an AutoPlayer move and register it"""
         # Create an appropriate AutoPlayer subclass instance
@@ -1014,17 +990,38 @@ class Game:
                 scores[tile],
             )
 
-    def state_after_move(self, move_number: int) -> State:
-        """Return a game state after the indicated move,
-        0=beginning state"""
-        # Initialize a fresh state object
-        s = State(
-            drawtiles=False,
+    def _new_state(self, *, drawtiles: bool = False) -> State:
+        """Return a fresh state for this game: an empty board and a full
+        bag, with the racks drawn from the bag if drawtiles is True and
+        otherwise empty"""
+        return State(
+            drawtiles=drawtiles,
             manual_wordcheck=self.manual_wordcheck(),
             tileset=self.tileset,
             locale=self.locale,
             board_type=self.board_type,
         )
+
+    def _replay_move(
+        self, player: int, move: MoveBase, rack: str, timestamp: datetime
+    ) -> None:
+        """Apply a recorded move while a game is being rebuilt from its
+        move list: the board and the scores are updated, but no tiles are
+        drawn; the mover's rack is set to what it was after the move"""
+        assert self.state is not None
+        # Do a "shallow apply" of the move, which updates
+        # the board and internal state variables but does
+        # not modify the bag or the racks
+        self.state.apply_move(move, shallow=True)
+        # Append to the move history
+        self.moves.append(MoveTuple(player, move, rack, timestamp))
+        self.state.set_rack(player, rack)
+
+    def state_after_move(self, move_number: int) -> State:
+        """Return a game state after the indicated move,
+        0=beginning state"""
+        # Initialize a fresh state object
+        s = self._new_state()
         # Set up the initial state
         assert self.state is not None
         for ix in range(2):

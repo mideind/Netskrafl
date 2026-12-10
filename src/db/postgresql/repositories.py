@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 import uuid
 
 from sqlalchemy import Select, select, delete, and_, or_, func, desc, asc, union_all
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from config import DEFAULT_LOCALE
@@ -1389,11 +1390,18 @@ class BlockRepository:
             yield row[0]
 
     def block_user(self, blocker_id: str, blocked_id: str) -> bool:
-        """Block a user. Returns True if newly blocked."""
-        if self.is_blocking(blocker_id, blocked_id):
-            return False
-        block = Block(blocker_id=blocker_id, blocked_id=blocked_id)
-        self._session.add(block)
+        """Block a user. Idempotent: returns True if the blocker is
+        blocking the user after the call, also when the block was
+        already there."""
+        # Insert the block unless it exists. This is one statement, so
+        # two simultaneous requests for the same block cannot collide on
+        # the primary key, as a check followed by an insert could.
+        stmt = (
+            pg_insert(Block)
+            .values(blocker_id=blocker_id, blocked_id=blocked_id)
+            .on_conflict_do_nothing(index_elements=["blocker_id", "blocked_id"])
+        )
+        self._session.execute(stmt)
         self._session.flush()
         return True
 
@@ -1628,6 +1636,13 @@ class ImageRepository:
         else:
             img = Image(user_id=user_id, fmt=fmt, image=image)
             self._session.add(img)
+        self._session.flush()
+
+    def delete_for_user(self, user_id: str) -> None:
+        """Delete all stored images (thumbnails) of a user."""
+        if not user_id:
+            return
+        self._session.execute(delete(Image).where(Image.user_id == user_id))
         self._session.flush()
 
 

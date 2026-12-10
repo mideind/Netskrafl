@@ -905,6 +905,9 @@ class UserModel:
         db.favorites.delete_for_user(user_id)
         db.challenges.delete_for_user(user_id)
         db.elo.delete_for_user(user_id)
+        # The thumbnails of the user's picture. The picture itself is in the
+        # user record: see User.delete_account()
+        db.images.delete_for_user(user_id)
 
     @classmethod
     def delete(cls, user_id: str) -> None:
@@ -1183,6 +1186,14 @@ class ImageModel:
     ) -> None:
         db = _get_db()
         db.images.set_thumbnail(uid, image, size)
+
+    @classmethod
+    def delete_for_user(cls, uid: str) -> None:
+        """Delete all stored thumbnails of a user's picture"""
+        if not uid:
+            return
+        db = _get_db()
+        db.images.delete_for_user(uid)
 
 
 # ---------------------------------------------------------------------------

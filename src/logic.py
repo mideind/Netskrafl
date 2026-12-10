@@ -62,14 +62,7 @@ from languages import (
     RECOGNIZED_LOCALES,
 )
 from skraflgame import Game
-from skraflmechanics import (
-    ChallengeMove,
-    ExchangeMove,
-    Move,
-    MoveBase,
-    PassMove,
-    ResignMove,
-)
+from skraflmechanics import move_from_client
 from autoplayers import autoplayer_for_locale, autoplayer_name
 from skrafluser import MAX_NICKNAME_LENGTH, User, fetch_users
 from skrafldb import (
@@ -566,83 +559,30 @@ def process_move(
     player_index = game.player_to_move()
     opponent_index = 1 - player_index
 
-    # Parse the move from the movestring we got back
-    m: MoveBase = Move("", 0, 0)
-    # pylint: disable=broad-except
-    try:
-        for mstr in movelist:
-            if mstr == "pass":
-                # Pass move (or accepting the last move in the game
-                # without challenging it)
-                m = PassMove()
-                break
-            if mstr.startswith("exch="):
-                # Exchange move
-                m = ExchangeMove(mstr[5:])
-                break
-            if mstr == "rsgn":
-                # Resign from game, forfeiting all points
-                assert game.state is not None
-                m = ResignMove(game.state.scores()[player_index])
-                break
-            if mstr == "chall":
-                # Challenging the last move
-                m = ChallengeMove()
-                break
-            sq, tile = mstr.split("=", 1)
-            row = "ABCDEFGHIJKLMNO".index(sq[0])
-            col = int(sq[1:]) - 1
-            if tile.startswith("?"):
-                # If the blank tile is played, the next character contains
-                # its meaning, i.e. the letter it stands for
-                letter = tile[1]
-                tile = "?"
-            else:
-                letter = tile
-            assert isinstance(m, Move)  # For mypy; Pylance is clever enough
-            m.add_cover(row, col, tile, letter)
-    except Exception as e:
-        logging.info("Exception in _process_move(): {0}".format(e))
+    # Parse the move from the move strings we got from the client
+    # (a resignation forfeits all of the player's points)
+    forfeited_points = (
+        game.state.scores()[player_index] if game.state is not None else 0
+    )
+    m = move_from_client(movelist, forfeited_points)
 
-    # Process the move string here
-    # Unpack the error code and message
-    err = game.check_legality(m, validate)
-    msg = ""
-    if isinstance(err, tuple):
-        err, msg = err
+    # Check the move, and register it if it is legal
+    err, msg = game.register_if_legal(m, validate)
 
     if err != Error.LEGAL:
         # Something was wrong with the move:
         # show the user a corresponding error message
         return jsonify(result=err, msg=msg)
 
-    opponent: Optional[str] = None
-
-    # Move is OK: register it and update the state
-    game.register_move(m)
-
-    # If it's the autoplayer's move, respond immediately
-    # (can be a bit time consuming if rack has one or two blank tiles)
+    # The opponent is now the player to move; None if it is a robot.
     # Note that if force_resign is True, opponent is the id
     # of the player who initiates the resignation (not the tardy player)
-    opponent = game.player_id_to_move()
+    opponent: Optional[str] = game.player_id_to_move()
 
-    is_over = game.is_over()
-
-    if not is_over:
-
-        if opponent is None:
-            # Generate an autoplayer move in response
-            game.autoplayer_move()
-            is_over = game.is_over()  # State may change during autoplayer_move()
-        elif m.needs_response_move:
-            # Challenge move: generate a response move
-            game.response_move()
-            is_over = game.is_over()  # State may change during response_move()
-
-    if is_over:
-        # If the game is now over, tally the final score
-        game.finalize_score()
+    # If it's the autoplayer's move, respond immediately; a challenge
+    # is also responded to here. If the game is now over, the final
+    # score is tallied.
+    is_over = game.respond_to_move(m)
 
     # Make sure the new game state is persistently recorded
     game.store(calc_elo_points=is_over)

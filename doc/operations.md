@@ -341,6 +341,45 @@ app's own value. The fields and their limits are in `src/guesthost.py`
   `/inituser` or a challenge page served to the app's HTTP client would
   break the app.
 
+## The warm-up game
+
+The Explo app can begin a new player's first run with a short game against a
+gentler robot, before there is an account (`src/warmup.py`; the calls and
+the rules are in `doc/warmup-api.md`). The server stores nothing for it: the
+game travels in a token that the server signs and the app sends back with
+each call, and no user, game, rating or statistic is touched.
+
+- **It is off until it is configured.** Who gets the warm-up is decided by
+  one configuration document (the record `warmup`, stored like the client
+  configuration record). Without the document, or with one that cannot be
+  read, `/warmup/start` answers every device with the classic flow. A deploy
+  of the code therefore changes nothing for users by itself.
+- **The rollout** is set with `/warmup/config`, authenticated like a
+  scheduled job. A POST replaces the document in full; `{"delete": true}`
+  removes it, which switches the feature off:
+  ```bash
+  curl -s https://<host>/warmup/config -H "X-Cron-Secret: <secret>"
+  curl -s -X POST https://<host>/warmup/config \
+    -H "X-Cron-Secret: <secret>" -H "Content-Type: application/json" \
+    -d '{"enabled": true, "percent": 10, "locales": ["is_IS"]}'
+  ```
+  The answer holds the stored document and the configuration in force. The
+  fields (the share of new devices, the languages, the experiment name, the
+  robot's tuning, a list of test devices) are described in the contract. A
+  change takes effect within a minute in every process.
+- **Who is asked.** Only an app version that contains the warm-up calls
+  `/warmup/start`, with the shared secret of the guest sign-in. A device that
+  already has a user gets the classic flow, and the answer for a device is
+  stable while the document is unchanged.
+- **Watching it.** Every `/warmup/start` writes a `warmup_start` entry to
+  the log (`doc/logging.md`). The other calls are ordinary request entries
+  without a user. Each move of a warm-up game runs the robot's move
+  generation on the server, as a move against a robot does.
+- **The token's key** is derived from the application's session secret, so
+  a change of that secret ends the warm-up games in progress.
+- `utils/warmup_simulate.py` plays warm-up games in bulk, to judge a tuning
+  of the robot before it is put in the document.
+
 ## Still to do
 
 1. **Riddle generation into PostgreSQL.** GoSkrafl's riddle generator writes

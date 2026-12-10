@@ -135,6 +135,10 @@ If port 8080 is taken on the machine, add `SERVER_PORT=<free port>`: with
 - **appversion.py**: The client configuration record (minimum app version,
   endpoint overrides, the guest host's settings validated by `guesthost.py`)
   that `/inituser` hands to the Explo apps
+- **warmup.py**: The warm-up game of the Explo app: a short game against a
+  gentler robot for a new player without an account. Nothing is stored: the
+  client holds the game as a signed token. Off unless its configuration
+  document says otherwise (`doc/warmup-api.md`, `doc/operations.md`)
 - **applog.py**, **maintenance.py**, **rtdb_cleanup.py**: structured logging,
   maintenance mode, and the nightly Realtime Database clean-up
 
