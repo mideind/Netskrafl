@@ -39,24 +39,32 @@ class TestBlockCRUD:
     def test_block_user(self, backend: "DatabaseBackendProtocol") -> None:
         """Can block a user."""
         # Use unique user pair for this test
-        backend.blocks.block_user("block-user-1", "block-user-2")
+        result = backend.blocks.block_user("block-user-1", "block-user-2")
 
-        # Returns True if newly blocked (first time)
-        # Note: may already be blocked from previous test run
+        # Returns True: the user is blocked after the call (and may
+        # already have been blocked, from a previous test run)
+        assert result is True
         assert backend.blocks.is_blocking("block-user-1", "block-user-2")
 
     def test_block_user_already_blocked(
         self, backend: "DatabaseBackendProtocol"
     ) -> None:
-        """Blocking an already blocked user returns False."""
+        """Blocking is idempotent: blocking an already blocked user
+        returns True, like the first block, and leaves one block."""
         # Use unique pair for this test to avoid interference
         # First block
-        backend.blocks.block_user("block-user-2", "block-user-1")
-        # Second block attempt should return False
-        result = backend.blocks.block_user("block-user-2", "block-user-1")
+        assert backend.blocks.block_user("block-user-2", "block-user-1") is True
+        # A second and a third block give the state after the call: blocked
+        assert backend.blocks.block_user("block-user-2", "block-user-1") is True
+        assert backend.blocks.block_user("block-user-2", "block-user-1") is True
 
-        # The second attempt should return False (already blocked)
-        assert result is False
+        assert backend.blocks.is_blocking("block-user-2", "block-user-1")
+        # There is still only one block for the pair
+        blocked = list(backend.blocks.list_blocked_users("block-user-2"))
+        assert blocked.count("block-user-1") == 1
+        # ...which one unblock removes
+        assert backend.blocks.unblock_user("block-user-2", "block-user-1") is True
+        assert not backend.blocks.is_blocking("block-user-2", "block-user-1")
 
     def test_unblock_user(self, backend: "DatabaseBackendProtocol") -> None:
         """Can unblock a user."""

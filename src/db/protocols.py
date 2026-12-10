@@ -1161,7 +1161,10 @@ class BlockRepositoryProtocol(Protocol):
         ...
 
     def block_user(self, blocker_id: str, blocked_id: str) -> bool:
-        """Block a user. Returns True if newly blocked."""
+        """Block a user. The operation is idempotent: it returns True if
+        the blocker is blocking the user after the call, which is also
+        the case when the block was already there. A repeated block
+        leaves the one block that exists as it is."""
         ...
 
     def unblock_user(self, blocker_id: str, blocked_id: str) -> bool:

@@ -656,10 +656,12 @@ class BlockRepository:
         return skrafldb.BlockModel.list_blocked_by(user_id, max_len)
 
     def block_user(self, blocker_id: str, blocked_id: str) -> bool:
-        """Block a user. Returns True if newly blocked."""
-        # Check if already blocked to return correct value
+        """Block a user. Idempotent: returns True if the blocker is
+        blocking the user after the call, also when the block was
+        already there."""
         if self.is_blocking(blocker_id, blocked_id):
-            return False
+            # Already blocked: do not add a second entity for the pair
+            return True
         return skrafldb.BlockModel.block_user(blocker_id, blocked_id)
 
     def unblock_user(self, blocker_id: str, blocked_id: str) -> bool:
