@@ -75,12 +75,10 @@ from warmup import (  # noqa: E402
     DEFAULT_MOVES,
     RobotTuning,
     WarmupGame,
-    WarmupRobot,
     WarmupSettings,
     default_settings,
     find_hint,
-    parse_move,
-    robot_kwargs,
+    warmup_robot,
 )
 from autoplayers import COMMON, TOP_SCORE, autoplayer_for_level  # noqa: E402
 
@@ -110,14 +108,13 @@ def standin_move(game: WarmupGame, locale: str, standin: str) -> skraflmechanics
     if standin == "hints":
         hint = find_hint(game)
         if hint is not None:
-            move = parse_move(game, hint["moves"])
-            assert move is not None
+            move = skraflmechanics.move_from_client(hint["moves"], 0)
             # As process_move() does: the check also completes the move
             err = game.check_legality(move, True)
             assert err == skraflmechanics.Error.LEGAL, err
             return move
-    return WarmupRobot(
-        game.state, max_score=STANDIN_MAX_SCORE, **robot_kwargs(locale, RobotTuning())
+    return warmup_robot(
+        game.state, RobotTuning(max_score=STANDIN_MAX_SCORE)
     ).generate_move()
 
 

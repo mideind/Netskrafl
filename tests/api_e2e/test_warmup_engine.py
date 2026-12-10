@@ -347,6 +347,9 @@ class TestRobot:
             apl = autoplayers.autoplayer_for_level(lc, 20)
             assert robot.pick_from == apl.kwargs.get("pick_from")
             assert robot.adaptive == apl.kwargs.get("adaptive")
+            # ...and without a ceiling on the score of its moves
+            assert robot.max_score is None
+            assert "max_score" not in apl.kwargs
 
     def test_robot_kwargs_are_a_copy(self) -> None:
         kwargs = warmup.robot_kwargs("is_IS", RobotTuning(pick_from=3))

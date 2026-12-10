@@ -24,9 +24,10 @@
 
     The game is played by WarmupGame, a subclass of Game whose storing
     methods do nothing, so that the client receives exactly the JSON it
-    gets for a normal robot game. The robot is WarmupRobot, a subclass of
-    the level-20 robot class with a ceiling on the score of the move it
-    picks. The normal robots are not changed in any way.
+    gets for a normal robot game. The robot is the level-20 robot, given
+    a ceiling on the score of the move it picks (a parameter of its class,
+    AutoPlayer_Custom, that the normal robots do not use), so the normal
+    robots play as before.
 
     The contract between the app and this module is in
     doc/warmup-api.md.
@@ -45,7 +46,7 @@ from typing import (
     Sequence,
     Tuple,
     TypedDict,
-    Union,
+    TypeGuard,
     cast,
 )
 
@@ -78,6 +79,7 @@ from languages import (
     RECOGNIZED_TO_SUPPORTED_LOCALES,
     set_game_locale,
     to_supported_locale,
+    vowels_for_locale,
 )
 from wordbase import Wordbase
 from dawgdictionary import PackedDawgDictionary
@@ -85,23 +87,19 @@ from skrafldb import ConfigModel, PrefsDict, UserModel
 from skraflmechanics import (
     BOARD_SIZE,
     Board,
-    ChallengeMove,
     ExchangeMove,
     Move,
     MoveBase,
     MoveSummaryTuple,
     PassMove,
     Rack,
+    ResignMove,
     State,
+    move_from_client,
+    move_from_summary,
 )
-from skraflplayer import (
-    AutoPlayer,
-    AutoPlayer_Custom,
-    AutoPlayerKwargs,
-    LeftPermutationNavigator,
-    MoveList as ScoredMoveList,
-)
-from skraflgame import ClientStateDict, Game, MoveTuple
+from skraflplayer import AutoPlayer_Custom, AutoPlayerKwargs, MoveGenerator
+from skraflgame import ClientStateDict, Game
 from autoplayers import ADAPTIVE, autoplayer_for_level, autoplayer_name
 
 
@@ -178,16 +176,6 @@ OPENING_VOWELS_MIN = 2
 OPENING_VOWELS_MAX = 3
 # Number of racks drawn at most while looking for an acceptable opening rack
 OPENING_MAX_DRAWS = 1000
-
-# The vowels of each game language, for the opening rack rule
-VOWELS: Mapping[str, str] = {
-    "is_IS": "aáeéiíoóuúyýæö",
-    "en_US": "aeiou",
-    "en_GB": "aeiou",
-    "nb_NO": "aeiouyæøå",
-    "nn_NO": "aeiouyæøå",
-    "pl_PL": "aąeęioóuy",
-}
 
 # Selection rules of the suggested word (hint)
 HINT_WORD_MIN = 3
@@ -281,12 +269,21 @@ def game_locale(lc: Optional[str]) -> str:
     return WARMUP_DEFAULT_LOCALE
 
 
-def robot_kwargs(locale: str, tuning: RobotTuning) -> AutoPlayerKwargs:
-    """Return the constructor arguments of the warm-up robot: a copy of
-    the level-20 robot's own, with the overrides in the tuning. The
-    shared dictionary of the level-20 robot is never modified."""
+def robot_kwargs(locale: str, tuning: RobotTuning, lead: int = 0) -> AutoPlayerKwargs:
+    """Return the constructor arguments of the warm-up robot when it is
+    to move with the human leading by the given number of points
+    (negative when the robot is ahead): a copy of the level-20 robot's
+    own, with the overrides in the tuning and the ceiling on the score
+    of the move (see catchup_ceiling()). The shared dictionary of the
+    level-20 robot is never modified."""
     apl = autoplayer_for_level(locale, ROBOT_LEVEL)
     kwargs = AutoPlayerKwargs(**apl.kwargs)
+    kwargs["max_score"] = catchup_ceiling(
+        tuning.get("max_score"),
+        lead,
+        tuning.get("catchup_after"),
+        tuning.get("catchup_share"),
+    )
     if (pick_from := tuning.get("pick_from")) is not None:
         kwargs["pick_from"] = pick_from
     if (adaptive := tuning.get("adaptive")) is not None:
@@ -295,43 +292,28 @@ def robot_kwargs(locale: str, tuning: RobotTuning) -> AutoPlayerKwargs:
         kwargs["discard_best_ratio_winning"] = ratio
     if (ratio := tuning.get("discard_best_ratio_losing")) is not None:
         kwargs["discard_best_ratio_losing"] = ratio
+    if is_catching_up(lead, tuning):
+        # Far behind: the robot also chooses among fewer of its best
+        # candidates, and leaves none of them out
+        if (pick_from := tuning.get("catchup_pick_from")) is not None:
+            kwargs["pick_from"] = pick_from
+            kwargs["adaptive"] = False
     return kwargs
+
+
+def warmup_robot(state: State, tuning: RobotTuning, lead: int = 0) -> AutoPlayer_Custom:
+    """Return the warm-up robot for the player to move in the state: the
+    level-20 robot's class, word list and way of choosing among
+    candidates, with a ceiling on the score of the move it picks. Moves
+    above the ceiling are simply not considered; the robot does not
+    otherwise play worse on purpose."""
+    return AutoPlayer_Custom(ROBOT_LEVEL, state, **robot_kwargs(state.locale, tuning, lead))
 
 
 def robot_vocabulary(locale: str) -> Optional[PackedDawgDictionary]:
     """Return the word list of the level-20 robot of the given language"""
     vocab = autoplayer_for_level(locale, ROBOT_LEVEL).kwargs.get("vocab")
     return Wordbase.dawg_for_vocab(vocab) if vocab else None
-
-
-class AllMoves(AutoPlayer):
-    """Generates every legal move for the player to move, in a reproducible
-    way: on the empty board, only horizontal moves through the start square
-    are generated, instead of the base class's random choice of an axis.
-    (The board is symmetric, so the vertical moves are the same moves
-    reflected.) Used for the opening rack rule and for the hint, both
-    of which must not depend on chance."""
-
-    def _generate_candidates(self) -> None:
-        """Generate a fresh candidate list"""
-        if not self.board().is_empty():
-            super()._generate_candidates()
-            return
-        self._candidates = []
-        lpn: Optional[LeftPermutationNavigator] = None
-        if len(self.rack()) > 1:
-            lpn = LeftPermutationNavigator(self.rack())
-            Wordbase.dawg().navigate(lpn)
-        ssq_row, ssq_col = self.board().start_square
-        axis = self._axis_from_row(ssq_row)
-        axis.init_crosschecks()
-        axis.mark_anchor(ssq_col)
-        axis.generate_moves(lpn)
-
-    def all_moves(self) -> List[Move]:
-        """Return all legal tile moves for the player to move"""
-        self._generate_candidates()
-        return [m for m in self.candidates() if isinstance(m, Move)]
 
 
 def catchup_ceiling(
@@ -357,47 +339,12 @@ def is_catching_up(lead: int, tuning: RobotTuning) -> bool:
     return bool(tuning.get("catchup_share")) and after is not None and lead > after
 
 
-class WarmupRobot(AutoPlayer_Custom):
-    """The warm-up robot: the level-20 robot's word list and way of
-    choosing among candidates, with a ceiling on the score of the move
-    it picks. Moves above the ceiling are simply not considered; the
-    robot does not otherwise play worse on purpose. The ceiling given is
-    the one for this move (see catchup_ceiling())."""
-
-    def __init__(
-        self, state: State, *, max_score: Optional[int], **kwargs: Any
-    ) -> None:
-        super().__init__(ROBOT_LEVEL, state, **kwargs)
-        self.max_score = max_score
-
-    def _find_best_move(self, depth: int) -> Optional[MoveBase]:
-        """Pick a move from the candidates. Unlike the base class, a single
-        candidate goes through the same checks as several: it must be
-        within the ceiling and in the robot's word list."""
-        if not self._candidates:
-            # No moves: must exchange or pass instead
-            return None
-        return self._pick_candidate(self._score_candidates())
-
-    def _pick_candidate(self, scored_candidates: ScoredMoveList) -> Optional[MoveBase]:
-        """From a sorted list of scored candidates, pick a move to make"""
-        if self.max_score is not None:
-            ceiling = self.max_score
-            scored_candidates = [c for c in scored_candidates if c.score <= ceiling]
-            if not scored_candidates:
-                if self._candidates_truncated:
-                    # The candidates were only the best of all legal moves
-                    # (from the moves sidecar): ask for all of them
-                    self._needs_all_candidates = True
-                # Otherwise, no move within the ceiling: exchange or pass
-                return None
-        return super()._pick_candidate(scored_candidates)
-
-
 def count_vowels(locale: str, tiles: str) -> int:
-    """Return the number of vowels among the tiles"""
-    vowels = VOWELS.get(locale, VOWELS[WARMUP_DEFAULT_LOCALE])
-    return sum(1 for t in tiles if t in vowels)
+    """Return the number of vowels among the tiles. A vowel that is on
+    two tiles counts twice: it is the tiles that are counted, not the
+    distinct letters (which an intersection of sets would give)."""
+    vowels = vowels_for_locale(locale)
+    return sum(t in vowels for t in tiles)
 
 
 def opening_words(state: State, vocab: Optional[PackedDawgDictionary]) -> List[str]:
@@ -405,7 +352,7 @@ def opening_words(state: State, vocab: Optional[PackedDawgDictionary]) -> List[s
     the given word list that the player to move can play through the start
     square of the empty board of the state"""
     words: List[str] = []
-    for m in AllMoves(0, state).all_moves():
+    for m in MoveGenerator(state).all_moves():
         w = m.word()
         if (
             OPENING_WORD_MIN <= len(w) <= OPENING_WORD_MAX
@@ -457,19 +404,14 @@ def draw_opening_racks(state: State) -> None:
     state.set_rack(ROBOT, rack.contents())
 
 
-def move_from_summary(board: Board, coord: str, tiles: str) -> MoveBase:
+def recorded_move(board: Board, coord: str, tiles: str) -> MoveBase:
     """Return the move described by a move summary, as recorded in the
     game token. Raises ValueError if the summary is not one that a
-    warm-up game produces."""
-    if coord:
-        if not tiles:
-            raise ValueError("Tile move without tiles")
-        return Move.from_summary(board, coord, tiles)
-    if tiles == "PASS":
-        return PassMove()
-    if tiles.startswith("EXCH "):
-        return ExchangeMove(tiles[5:])
-    raise ValueError(f"Unexpected move in a warm-up game: {tiles}")
+    warm-up game produces: a tile move, a pass or an exchange."""
+    m = move_from_summary(board, coord, tiles)
+    if not isinstance(m, (Move, PassMove, ExchangeMove)):
+        raise ValueError(f"Unexpected move in a warm-up game: {coord} {tiles}")
+    return m
 
 
 # A recorded move: coordinate, tiles and the mover's rack after the move
@@ -506,38 +448,29 @@ class WarmupGame(Game):
         self.robot_level = ROBOT_LEVEL
         self.timestamp = self.ts_last_move = datetime.now(UTC)
 
-    def _fresh_state(self) -> State:
-        """Return a fresh state for this game, with a full bag and empty racks"""
-        return State(
-            drawtiles=False,
-            tileset=self.tileset,
-            manual_wordcheck=False,
-            locale=self.locale,
-            board_type=self.board_type,
-        )
-
     @classmethod
     def start(cls, locale: str, settings: WarmupSettings) -> WarmupGame:
         """Start a new warm-up game in the given game language"""
         set_game_locale(locale)
         game = cls(locale, settings)
-        game.state = state = game._fresh_state()
+        game.state = state = game._new_state()
         draw_opening_racks(state)
         game.initial_racks = [state.rack(HUMAN), state.rack(ROBOT)]
         return game
 
     @classmethod
     def rebuild(cls, data: WarmupGameData) -> WarmupGame:
-        """Rebuild a warm-up game from its recorded data, as Game._do_load()
-        rebuilds a stored game: the moves are applied without drawing tiles,
-        and the racks are set as recorded. Raises ValueError, KeyError or
-        IndexError if the data does not describe a game."""
+        """Rebuild a warm-up game from its recorded data, with the steps
+        that Game._do_load() rebuilds a stored game with: the moves are
+        applied without drawing tiles, and the racks are set as recorded.
+        Raises ValueError, KeyError or IndexError if the data does not
+        describe a game."""
         locale = data["lc"]
         if locale not in WARMUP_LOCALES:
             raise ValueError(f"Not a warm-up game language: {locale}")
         set_game_locale(locale)
         game = cls(locale, data["set"])
-        game.state = state = game._fresh_state()
+        game.state = state = game._new_state()
         irack0, irack1 = data["ir"]
         game.initial_racks = [irack0, irack1]
         state.set_rack(HUMAN, irack0)
@@ -548,12 +481,10 @@ class WarmupGame(Game):
         now = datetime.now(UTC)
         tileset = game.tileset
         for coord, tiles, rack in data["mv"]:
-            m = move_from_summary(state.board(), coord, tiles)
+            m = recorded_move(state.board(), coord, tiles)
             # Raises KeyError for a tile that is not in the tile set
             tileset.score(rack)
-            state.apply_move(m, shallow=True)
-            game.moves.append(MoveTuple(player, m, rack, now))
-            state.set_rack(player, rack)
+            game._replay_move(player, m, rack, now)
             player = 1 - player
         # Find out what tiles are now in the bag
         state.recalc_bag()
@@ -638,27 +569,10 @@ class WarmupGame(Game):
     def autoplayer_move(self) -> None:
         """Generate a move by the warm-up robot and register it"""
         assert self.state is not None
-        tuning = self.settings["robot"]
         # The human's lead, now that the robot is to move
         scores = self.state.scores()
         lead = scores[HUMAN] - scores[ROBOT]
-        kwargs = robot_kwargs(self.locale, tuning)
-        if is_catching_up(lead, tuning):
-            # Far behind: the robot also chooses among fewer of its best
-            # candidates, and leaves none of them out
-            if (pick_from := tuning.get("catchup_pick_from")) is not None:
-                kwargs["pick_from"] = pick_from
-                kwargs["adaptive"] = False
-        robot = WarmupRobot(
-            self.state,
-            max_score=catchup_ceiling(
-                tuning.get("max_score"),
-                lead,
-                tuning.get("catchup_after"),
-                tuning.get("catchup_share"),
-            ),
-            **kwargs,
-        )
+        robot = warmup_robot(self.state, self.settings["robot"], lead)
         move = robot.generate_move()
         self.register_move(move)
         self.last_move = move  # Store a response move
@@ -683,72 +597,30 @@ class WarmupGame(Game):
 MoveReply = Dict[str, Any]
 
 
-def parse_move(game: WarmupGame, movelist: Iterable[Any]) -> Optional[MoveBase]:
-    """Parse the move strings of a request, as logic.process_move() does:
-    'pass', 'exch=<tiles>', 'chall', or '<square>=<tile>' strings, with
-    '?x' for a blank meaning x. Returns None for a resignation, which is
-    not allowed in a warm-up game."""
-    m: MoveBase = Move("", 0, 0)
-    # pylint: disable=broad-except
-    try:
-        for mstr in movelist:
-            if not isinstance(mstr, str):
-                continue
-            if mstr == "pass":
-                m = PassMove()
-                break
-            if mstr.startswith("exch="):
-                m = ExchangeMove(mstr[5:])
-                break
-            if mstr == "rsgn":
-                return None
-            if mstr == "chall":
-                m = ChallengeMove()
-                break
-            sq, tile = mstr.split("=", 1)
-            row = "ABCDEFGHIJKLMNO".index(sq[0])
-            col = int(sq[1:]) - 1
-            if tile.startswith("?"):
-                # A blank tile, followed by the letter it stands for
-                letter = tile[1]
-                tile = "?"
-            else:
-                letter = tile
-            assert isinstance(m, Move)
-            m.add_cover(row, col, tile, letter)
-    except Exception as e:
-        logging.info(f"Exception in warm-up parse_move(): {e}")
-    return m
-
-
-def process_move(game: WarmupGame, movelist: Iterable[Any], mcount: int) -> MoveReply:
+def process_move(game: WarmupGame, movelist: Iterable[str], mcount: int) -> MoveReply:
     """Process the human's move in a warm-up game: check it, apply it and,
     unless the game is now over, let the robot answer. This is the warm-up
-    counterpart of logic.submit_move() and logic.process_move(), without
-    any storing or notification. Returns the short game state, as
-    /submitmove does, or a refusal with a 'result' code."""
+    counterpart of logic.submit_move() and logic.process_move(), built
+    from the same steps (the parsing of the move strings, and the Game
+    methods that check, register and answer a move), without any storing
+    or notification. Returns the short game state, as /submitmove does,
+    or a refusal with a 'result' code."""
     # Make sure the client is in sync with the server
     if mcount != game.num_moves():
         return dict(result=Error.OUT_OF_SYNC)
     if game.is_over():
         # As /submitmove answers a move in a finished game
         return dict(result=Error.GAME_NOT_FOUND)
-    assert game.state is not None
     set_game_locale(game.locale)
-    m = parse_move(game, movelist)
-    if m is None:
+    m = move_from_client(movelist, 0)
+    if isinstance(m, ResignMove):
         # No resignation in a warm-up game
         return dict(result=Error.NULL_MOVE, msg="")
-    err: Union[int, Tuple[int, str]] = game.check_legality(m, True)
-    msg = ""
-    if isinstance(err, tuple):
-        err, msg = err
+    err, msg = game.register_if_legal(m, True)
     if err != Error.LEGAL:
         return dict(result=err, msg=msg)
-    game.register_move(m)
-    if not game.is_over():
-        # The robot answers, unless that was the human's last turn
-        game.autoplayer_move()
+    # The robot answers, unless that was the human's last turn
+    game.respond_to_move(m)
     return dict(game.client_state(HUMAN))
 
 
@@ -786,7 +658,7 @@ def find_hint(game: WarmupGame) -> Optional[HintDict]:
     # The best move within the limit, and the lowest-scoring one above it
     best: Optional[Tuple[HintKey, Move, int]] = None
     lowest: Optional[Tuple[HintKey, Move, int]] = None
-    for m in AllMoves(0, state).all_moves():
+    for m in MoveGenerator(state).all_moves():
         w = m.word()
         if not HINT_WORD_MIN <= len(w) <= HINT_WORD_MAX:
             continue
@@ -1126,7 +998,9 @@ def move_api() -> ResponseType:
         game = game_from_token(rq.get("token"))
     except TokenError as e:
         return jsonify(ok=False, err=e.code)
-    reply = process_move(game, rq.get_list("moves"), rq.get_int("mcount"))
+    # Only strings can describe a move; anything else in the list is left out
+    movelist: List[str] = [m for m in rq.get_list("moves") if isinstance(m, str)]
+    reply = process_move(game, movelist, rq.get_int("mcount"))
     if is_refusal(reply):
         return jsonify(ok=True, **reply)
     return jsonify(
@@ -1147,18 +1021,22 @@ def wordcheck_api() -> ResponseType:
         lc = decode_token(rq.get("token"))["lc"]
     except TokenError as e:
         return jsonify(ok=False, err=e.code)
-    words: List[Any] = rq.get_list("words")
-    word: Any = rq["word"]
+    given = rq.get_list("words")
+    words: List[str] = [w for w in given if isinstance(w, str)]
+    word = rq.get("word", "")
     # The same sanity check as /wordcheck: never more than 16 words
-    # (major-axis word plus up to 15 cross-axis words)
+    # (major-axis word plus up to 15 cross-axis words). Here, the words
+    # must also all be strings, as must the word that is echoed back.
     if (
         not words
+        or len(words) != len(given)
         or len(words) > BOARD_SIZE + 1
-        or not all(isinstance(w, str) and len(w) <= BOARD_SIZE for w in words)
+        or any(len(w) > BOARD_SIZE for w in words)
+        or not isinstance(word, str)
     ):
         return jsonify(ok=False)
     wdb = Wordbase.dawg_for_locale(lc)
-    valid = [(w, w in wdb) for w in cast(List[str], words)]
+    valid: List[Tuple[str, bool]] = [(w, w in wdb) for w in words]
     ok = all(v[1] for v in valid)
     return jsonify(word=word, ok=ok, valid=valid)
 
@@ -1238,9 +1116,19 @@ class WarmupConfig(TypedDict):
     force: List[str]
 
 
-CONFIG_FIELDS = frozenset(
-    ("enabled", "percent", "locales", "experiment", "variant", "moves", "robot", "force")
-)
+class WarmupConfigDoc(TypedDict, total=False):
+    """The stored configuration document: any of the fields of
+    WarmupConfig. A field that is left out takes its default; a robot
+    tuning is laid over the default tuning, field by field."""
+
+    enabled: bool
+    percent: int
+    locales: Optional[List[str]]
+    experiment: str
+    variant: str
+    moves: int
+    robot: RobotTuning
+    force: List[str]
 
 
 def default_config() -> WarmupConfig:
@@ -1258,83 +1146,104 @@ def default_config() -> WarmupConfig:
     )
 
 
-def _is_int(val: Any) -> bool:
+def _is_int(val: Any) -> TypeGuard[int]:
     """True if the value is an integer (and not a boolean)"""
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def validate_config(values: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+def _is_str_list(val: Any) -> TypeGuard[List[str]]:
+    """True if the value is a list of strings"""
+    return isinstance(val, list) and all(isinstance(v, str) for v in cast(List[Any], val))
+
+
+def validate_config(values: Mapping[str, Any]) -> Tuple[Optional[WarmupConfigDoc], str]:
     """Validate a candidate configuration document. Returns (document, "")
     if it is valid, or (None, error_message) otherwise. The document holds
     only the fields given; the others take their defaults when it is read."""
-    doc: Dict[str, Any] = {}
+    doc = WarmupConfigDoc()
     for key, val in values.items():
-        if key not in CONFIG_FIELDS:
-            return None, f"Unknown field: {key}"
         if key == "enabled":
             if not isinstance(val, bool):
                 return None, "enabled must be true or false"
+            doc["enabled"] = val
         elif key == "percent":
             if not _is_int(val) or not 0 <= val <= 100:
                 return None, "percent must be an integer 0-100"
+            doc["percent"] = val
         elif key == "locales":
-            if val is not None:
-                if not isinstance(val, list) or not all(
-                    isinstance(lc, str) and lc in WARMUP_LOCALES
-                    for lc in cast(List[Any], val)
-                ):
-                    return None, (
-                        "locales must be null or a list of "
-                        + ", ".join(sorted(WARMUP_LOCALES))
-                    )
-                val = list(cast(List[str], val))
+            if val is None:
+                doc["locales"] = None
+            elif _is_str_list(val) and all(lc in WARMUP_LOCALES for lc in val):
+                doc["locales"] = list(val)
+            else:
+                return None, (
+                    "locales must be null or a list of "
+                    + ", ".join(sorted(WARMUP_LOCALES))
+                )
         elif key == "experiment":
             if not isinstance(val, str) or not 0 < len(val) <= _MAX_EXPERIMENT_LENGTH:
                 return None, f"experiment must be a string of 1-{_MAX_EXPERIMENT_LENGTH} characters"
+            doc["experiment"] = val
         elif key == "variant":
             if not isinstance(val, str) or not 0 < len(val) <= _MAX_VARIANT_LENGTH:
                 return None, f"variant must be a string of 1-{_MAX_VARIANT_LENGTH} characters"
+            doc["variant"] = val
         elif key == "moves":
             if not _is_int(val) or not 1 <= val <= _MAX_MOVES:
                 return None, f"moves must be an integer 1-{_MAX_MOVES}"
+            doc["moves"] = val
         elif key == "robot":
             try:
-                val = dict(parse_robot_tuning(val))
+                doc["robot"] = parse_robot_tuning(val)
             except ValueError as e:
                 return None, str(e)
         elif key == "force":
             if (
-                not isinstance(val, list)
-                or len(cast(List[Any], val)) > _MAX_FORCE_DEVICES
-                or not all(
-                    isinstance(d, str) and 0 < len(d) <= MAX_DEVICE_ID_LENGTH
-                    for d in cast(List[Any], val)
-                )
+                not _is_str_list(val)
+                or len(val) > _MAX_FORCE_DEVICES
+                or not all(0 < len(d) <= MAX_DEVICE_ID_LENGTH for d in val)
             ):
                 return None, (
                     f"force must be a list of at most {_MAX_FORCE_DEVICES} device ids"
                 )
-            val = list(cast(List[str], val))
-        doc[key] = val
+            doc["force"] = list(val)
+        else:
+            return None, f"Unknown field: {key}"
     return doc, ""
 
 
-def effective_config(doc: Optional[Mapping[str, Any]]) -> WarmupConfig:
+def effective_config(doc: Optional[WarmupConfigDoc]) -> WarmupConfig:
     """Return the configuration in force, given a validated document:
     the defaults, with the fields of the document. The robot tuning in
     the document is added to the default tuning."""
     cfg = default_config()
-    if doc:
+    if not doc:
+        return cfg
+    if "enabled" in doc:
+        cfg["enabled"] = doc["enabled"]
+    if "percent" in doc:
+        cfg["percent"] = doc["percent"]
+    if "locales" in doc:
+        cfg["locales"] = doc["locales"]
+    if "experiment" in doc:
+        cfg["experiment"] = doc["experiment"]
+    if "variant" in doc:
+        cfg["variant"] = doc["variant"]
+    if "moves" in doc:
+        cfg["moves"] = doc["moves"]
+    if "robot" in doc:
         robot = RobotTuning(**cfg["robot"])
-        robot.update(cast(RobotTuning, doc.get("robot") or {}))
-        cfg.update(cast(WarmupConfig, doc))
+        robot.update(doc["robot"])
         cfg["robot"] = robot
+    if "force" in doc:
+        cfg["force"] = doc["force"]
     return cfg
 
 
 def load_stored_config() -> Optional[Dict[str, Any]]:
     """Return the stored configuration document, or None if there is
-    none. Raises an exception if the database cannot be read."""
+    none. It is returned as it is stored, not yet validated (see
+    load_config()). Raises an exception if the database cannot be read."""
     cached = memcache.get(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
     if cached is not None:
         return cast(Optional[Dict[str, Any]], cached or None)
@@ -1365,8 +1274,8 @@ def load_config() -> WarmupConfig:
     return effective_config(valid)
 
 
-def save_config(doc: Mapping[str, Any]) -> None:
-    """Store a (validated) configuration document and invalidate the cache"""
+def save_config(doc: WarmupConfigDoc) -> None:
+    """Store a validated configuration document and invalidate the cache"""
     ConfigModel.set_doc(WARMUP_CONFIG_ID, dict(doc))
     memcache.delete(_CACHE_KEY, namespace=_CACHE_NAMESPACE)
 
