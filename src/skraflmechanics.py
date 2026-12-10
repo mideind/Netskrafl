@@ -22,9 +22,21 @@
 
 from __future__ import annotations
 
-from typing import Callable, List, Mapping, NamedTuple, Tuple, Iterator, Union, Optional, Type
+from typing import (
+    Callable,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
 import abc
+import logging
 from random import SystemRandom
 
 from config import DEFAULT_LOCALE, Error, BoardType, BoardTypes
@@ -1708,3 +1720,83 @@ class ResignMove(MoveBase):
     def check_legality(self, state: State, validate: bool) -> Union[int, Tuple[int, str]]:
         """A ResignMove is always legal"""
         return Error.LEGAL
+
+
+def move_from_summary(
+    board: Board, coord: str, tiles: str, score: int = 0
+) -> Optional[MoveBase]:
+    """Return the move described by a move summary (coordinate, tiles and
+    score), as stored in the move list of a game, or None if the summary
+    does not describe a move. The board must be the one the move is
+    played on (see Move.from_summary())."""
+    if coord:
+        # Normal tile move: A15 = horizontal, 15A = vertical, and the
+        # tiles string may contain blanks ('?') followed by their meaning
+        return Move.from_summary(board, coord, tiles) if tiles else None
+    if not tiles:
+        # Degenerate (error) case: this move is stored incorrectly.
+        # Probably an artifact of the move to Google Cloud NDB.
+        return None
+    if tiles[0:4] == "EXCH":
+        # Exchange move
+        return ExchangeMove(tiles[5:])
+    if tiles == "PASS":
+        # Pass move
+        return PassMove()
+    if tiles == "RSGN":
+        # Game resigned
+        return ResignMove(-score)
+    if tiles == "CHALL":
+        # Last move challenged
+        return ChallengeMove()
+    if tiles == "RESP":
+        # Response to challenge
+        return ResponseMove(score)
+    return None
+
+
+def move_from_client(movelist: Iterable[str], forfeited_points: int) -> MoveBase:
+    """Return the move described by the move strings that a client sends:
+    'pass', 'exch=<tiles>', 'rsgn', 'chall', or one '<square>=<tile>'
+    string for each tile laid down, with '?x' for a blank tile that stands
+    for the letter x. forfeited_points is the score that the player gives
+    up by resigning. Strings that cannot be understood end the parsing:
+    the move is returned as far as it got, for the legality check to
+    refuse."""
+    m: MoveBase = Move("", 0, 0)
+    # pylint: disable=broad-except
+    try:
+        for mstr in movelist:
+            if mstr == "pass":
+                # Pass move (or accepting the last move in the game
+                # without challenging it)
+                m = PassMove()
+                break
+            if mstr.startswith("exch="):
+                # Exchange move
+                m = ExchangeMove(mstr[5:])
+                break
+            if mstr == "rsgn":
+                # Resign from game, forfeiting all points
+                m = ResignMove(forfeited_points)
+                break
+            if mstr == "chall":
+                # Challenging the last move
+                m = ChallengeMove()
+                break
+            sq, tile = mstr.split("=", 1)
+            row = Board.ROWIDS.index(sq[0])
+            col = int(sq[1:]) - 1
+            if tile.startswith("?"):
+                # If the blank tile is played, the next character contains
+                # its meaning, i.e. the letter it stands for
+                letter = tile[1]
+                tile = "?"
+            else:
+                letter = tile
+            assert isinstance(m, Move)  # For mypy; Pylance is clever enough
+            m.add_cover(row, col, tile, letter)
+    except Exception as e:
+        logging.info(f"Exception while parsing a move from a client: {e}")
+    return m
+
