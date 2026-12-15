@@ -53,6 +53,7 @@ from flask import (
 )
 from flask.typing import ResponseReturnValue
 from flask.wrappers import Request, Response
+from werkzeug.datastructures import MultiDict
 from werkzeug.utils import send_file  # type: ignore
 
 from authlib.integrations.flask_client import OAuth  # type: ignore
@@ -511,11 +512,9 @@ class RequestData:
     def __init__(self, rq: Request, *, use_args: bool = False) -> None:
         # If JSON data is present, assume this is a JSON request
         self.q: Dict[str, Any] = cast(Any, rq).get_json(silent=True)
-        self.using_json = True
         if not self.q:
             # No JSON data: assume this is a form-encoded request
             self.q = rq.form
-            self.using_json = False
             if not self.q:
                 # As a last resort, and if permitted, fall back to URL arguments
                 if use_args:
@@ -569,12 +568,13 @@ class RequestData:
 
     def get_list(self, key: str) -> List[Any]:
         """Obtain a list data item from the request"""
-        if self.using_json:
-            # Normal get from a JSON dictionary
-            r = self.q.get(key, [])
-        else:
-            # Use special getlist() call on request.form object
+        if isinstance(self.q, MultiDict):
+            # Use special getlist() call on request.form (or request.args) object
             r = cast(Any, self.q).getlist(key + "[]")
+        else:
+            # Normal get from a JSON dictionary, or from the empty dictionary
+            # of a request that has no data (or whose body could not be read)
+            r = self.q.get(key, [])
         return cast(List[Any], r) if isinstance(r, list) else []
 
     def __getitem__(self, key: str) -> Any:

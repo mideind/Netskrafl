@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from flask.testing import FlaskClient
 
+from config import Error
 from tests.api_e2e.conftest import (
     AuthHelper,
 )
@@ -114,6 +115,121 @@ class TestWordCheck:
         assert data is not None
         assert data.get("ok") is True
 
+        auth.logout()
+
+    def test_form_encoded_words(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+    ) -> None:
+        """The words can also be sent as form data."""
+        auth.login_user(
+            sub="form-wordcheck-001",
+            name="Form Word Checker",
+            email="formwordcheck@example.com",
+        )
+        response = client.post(
+            "/wordcheck",
+            data={"words[]": ["test", "word"], "word": "test", "locale": "en_US"},
+        )
+        assert response.status_code == 200
+        assert response.get_json() == {
+            "word": "test",
+            "ok": True,
+            "valid": [["test", True], ["word", True]],
+        }
+        auth.logout()
+
+    def test_too_many_words(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+    ) -> None:
+        """More words than a move can form are refused, without a verdict."""
+        auth.login_user(
+            sub="many-wordcheck-001",
+            name="Many Word Checker",
+            email="manywordcheck@example.com",
+        )
+        response = client.post(
+            "/wordcheck",
+            json={"words": ["test"] * 17, "word": "test", "locale": "en_US"},
+        )
+        assert response.status_code == 200
+        assert response.get_json() == {"ok": False}
+        auth.logout()
+
+
+# Request bodies, all sent as JSON, that hold no usable data
+BODIES_WITHOUT_DATA = [
+    pytest.param(b"", id="empty"),
+    pytest.param(b"{}", id="empty-object"),
+    pytest.param(b'{"word":"test","words":["te', id="truncated"),
+]
+
+
+@pytest.mark.api_e2e
+class TestRequestWithoutData:
+    """A request whose body was lost or cut off on the way must be answered,
+    not cause an exception in the routes that read a list from it."""
+
+    @pytest.mark.parametrize("body", BODIES_WITHOUT_DATA)
+    def test_wordcheck(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        body: bytes,
+    ) -> None:
+        """The answer is an error status: a client can take a plain
+        ok=False to mean that the word is not valid."""
+        auth.login_user(
+            sub="nodata-wordcheck-001",
+            name="No Data Checker",
+            email="nodatawordcheck@example.com",
+        )
+        response = client.post(
+            "/wordcheck", data=body, content_type="application/json"
+        )
+        assert response.status_code == 400
+        assert response.get_json() == {"ok": False}
+        auth.logout()
+
+    @pytest.mark.parametrize("body", BODIES_WITHOUT_DATA)
+    def test_submitmove(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        body: bytes,
+    ) -> None:
+        """Without a game id, there is no game to make a move in."""
+        auth.login_user(
+            sub="nodata-submitmove-001",
+            name="No Data Mover",
+            email="nodatasubmitmove@example.com",
+        )
+        response = client.post(
+            "/submitmove", data=body, content_type="application/json"
+        )
+        assert response.status_code == 200
+        assert response.get_json() == {"result": Error.GAME_NOT_FOUND}
+        auth.logout()
+
+    @pytest.mark.parametrize("body", BODIES_WITHOUT_DATA)
+    def test_moves(
+        self,
+        client: FlaskClient,
+        auth: AuthHelper,
+        body: bytes,
+    ) -> None:
+        """Without a board, there are no moves to generate."""
+        auth.login_user(
+            sub="nodata-moves-001",
+            name="No Data Generator",
+            email="nodatamoves@example.com",
+        )
+        response = client.post("/moves", data=body, content_type="application/json")
+        assert response.status_code == 400
+        assert response.get_json() == {"ok": False}
         auth.logout()
 
 
