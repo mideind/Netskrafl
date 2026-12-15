@@ -510,8 +510,13 @@ class RequestData:
     _FALSE_SET = frozenset(("false", "False", "0", 0, False))
 
     def __init__(self, rq: Request, *, use_args: bool = False) -> None:
-        # If JSON data is present, assume this is a JSON request
-        self.q: Dict[str, Any] = cast(Any, rq).get_json(silent=True)
+        # If JSON data is present, assume this is a JSON request.
+        # JSON that is not an object (a list, a number...) has no
+        # named parameters, and is treated as if there were no data.
+        data: Any = cast(Any, rq).get_json(silent=True)
+        self.q: Dict[str, Any] = (
+            cast(Dict[str, Any], data) if isinstance(data, dict) else {}
+        )
         if not self.q:
             # No JSON data: assume this is a form-encoded request
             self.q = rq.form

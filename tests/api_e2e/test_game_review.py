@@ -165,13 +165,16 @@ BODIES_WITHOUT_DATA = [
     pytest.param(b"", id="empty"),
     pytest.param(b"{}", id="empty-object"),
     pytest.param(b'{"word":"test","words":["te', id="truncated"),
+    pytest.param(b'["test"]', id="not-an-object-list"),
+    pytest.param(b"5", id="not-an-object-number"),
 ]
 
 
 @pytest.mark.api_e2e
 class TestRequestWithoutData:
-    """A request whose body was lost or cut off on the way must be answered,
-    not cause an exception in the routes that read a list from it."""
+    """A request whose body was lost or cut off on the way, or is not a JSON
+    object, must be answered, not cause an exception in the routes that read
+    a list from it."""
 
     @pytest.mark.parametrize("body", BODIES_WITHOUT_DATA)
     def test_wordcheck(
