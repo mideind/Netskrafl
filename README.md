@@ -89,7 +89,12 @@ that can be used for subsequent logins without repeating the OAuth2 flow.
 
 - **Auth mechanism**: Session cookies (stored in native HTTP client)
 - **Login endpoints**: `/oauth_google`, `/oauth_apple`, `/oauth_fb`, `/oauth_explo`
-- **Token lifetime**: 30 days (configurable)
+- **Token lifetime**: 30 days (configurable). A login at `/oauth_explo` with a token
+  that is more than a day old returns a new token, valid for 30 days from then, in the
+  `token` and `expires` fields of the response, and the app stores it in place of the
+  old one. An app that is opened at least once in 30 days thus stays signed in, for up to
+  a year from the sign-in with the OAuth2 provider; after that the user signs in again.
+  When `expires` is null, the token is the one that the app sent, unchanged
 
 #### 3. Cross-Origin Web Clients (e.g., Málstaður)
 

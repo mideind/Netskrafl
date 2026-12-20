@@ -118,8 +118,10 @@ class UserLoginDict(TypedDict):
     # Our own token, which the client can pass back later to authenticate
     # without using the third party authentication providers
     token: str
-    # If we just generated a new Explo token, this is its expiration time,
-    # as an ISO format date and time string
+    # If the token is new (issued at this login, or a renewal of the token
+    # that the client presented), this is its expiration time, as an ISO
+    # format date and time string. It is None if the client's own token
+    # is returned unchanged.
     expires: Optional[str]
     # All preferences of this user, including defaults
     prefs: NotRequired[PrefsDict]
@@ -190,6 +192,10 @@ class JWTClaims(TypedDict, total=False):
     nbf: float | datetime  # Not before time (Unix timestamp)
     jti: str  # JWT ID (unique identifier)
     aud: str | List[str]  # Audience (JWT_AUDIENCE)
+    # Time of the sign-in that a renewed login token stems from (Unix
+    # timestamp). A token without this claim was issued at a sign-in,
+    # so its 'iat' claim is that time.
+    auth_time: float
 
 
 # Maximum length of player nickname
@@ -197,6 +203,16 @@ MAX_NICKNAME_LENGTH = 15
 
 # Default login token lifetime
 DEFAULT_TOKEN_LIFETIME = timedelta(days=30)
+
+# A login token that is presented at /oauth_explo is replaced by a new one
+# with a full lifetime once it is this old, so that a player who keeps using
+# the app is not sent back to the sign-in with a third party every 30 days
+TOKEN_RENEWAL_AGE = timedelta(days=1)
+
+# ...but no token lasts longer than this from the sign-in (with a third
+# party, or as a guest) that it stems from. After that, the client must
+# sign in again.
+TOKEN_RENEWAL_CAP = timedelta(days=365)
 
 # Key IDs for the client secret key used to sign our own tokens.
 # Change these if the key is rotated or the token structure is updated.
@@ -243,6 +259,36 @@ def prefs_copy(prefs: Optional[PrefsDict]) -> PrefsDict:
     return cast(PrefsDict, dict(prefs or {}))
 
 
+def _encode_login_token(
+    user_id: str,
+    now: datetime,
+    expires: datetime,
+    auth_time: Optional[datetime] = None,
+) -> str:
+    """Create a login token for a user: our own client token, which the
+    client can pass back later instead of using the third party
+    authentication providers. A renewed token carries the time of the
+    sign-in that it stems from."""
+    claims: JWTClaims = {
+        "iss": PROJECT_ID,
+        "sub": user_id,
+        "exp": expires,
+        "iat": now,
+        "nbf": now,
+        "jti": str(uuid.uuid4()),
+        "aud": JWT_AUDIENCE,
+    }
+    if auth_time is not None:
+        # PyJWT converts datetimes in exp, iat and nbf only
+        claims["auth_time"] = int(auth_time.timestamp())
+    return jwt.encode(
+        cast(Dict[str, Any], claims),
+        TOKEN_SECRET,
+        algorithm=JWT_ALGORITHM,
+        headers={"kid": CURRENT_KID},
+    )
+
+
 def make_login_dict(
     user_id: str,
     nickname: str,
@@ -262,21 +308,7 @@ def make_login_dict(
         # which the client can pass back later
         # instead of using the third party
         # authentication providers
-        claims: JWTClaims = {
-            "iss": PROJECT_ID,
-            "sub": user_id,
-            "exp": expires,
-            "iat": now,
-            "nbf": now,
-            "jti": str(uuid.uuid4()),
-            "aud": JWT_AUDIENCE,
-        }
-        token = jwt.encode(
-            cast(Dict[str, Any], claims),
-            TOKEN_SECRET,
-            algorithm=JWT_ALGORITHM,
-            headers={"kid": CURRENT_KID},
-        )
+        token = _encode_login_token(user_id, now, expires)
     result: UserLoginDict = {
         "user_id": user_id,
         "nickname": nickname,
@@ -348,6 +380,11 @@ def _decode_claims(
     if aud is not None and not isinstance(aud, str):
         # PyJWT accepts a list of audiences; we only ever issue a single one
         raise jwt.InvalidTokenError("Claim 'aud' must be a string")
+    auth_time = payload.get("auth_time")
+    if auth_time is not None and (
+        isinstance(auth_time, bool) or not isinstance(auth_time, (int, float))
+    ):
+        raise jwt.InvalidTokenError("Claim 'auth_time' must be a number")
     # Every declared key has now been validated, by PyJWT or above,
     # so the narrowing is justified
     return cast(JWTClaims, payload)
@@ -379,12 +416,16 @@ def log_paywall(user: User, reason: str) -> None:
     )
 
 
+def _claim_time(value: float | datetime) -> datetime:
+    """Return a time claim of a JWT as a timezone-aware datetime"""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    return datetime.fromtimestamp(float(value), UTC)
+
+
 def _expiry_of(claims: JWTClaims) -> datetime:
     """Return the expiry time of a set of JWT claims"""
-    exp_claim = claims.get("exp", 0.0)
-    if isinstance(exp_claim, datetime):
-        return exp_claim if exp_claim.tzinfo else exp_claim.replace(tzinfo=UTC)
-    return datetime.fromtimestamp(float(exp_claim), UTC)
+    return _claim_time(claims.get("exp", 0.0))
 
 
 def _expired_token_fields(
@@ -450,6 +491,48 @@ def verify_token(token: str) -> Optional[JWTClaims]:
 
 # Backwards-compatible alias
 verify_explo_token = verify_token
+
+
+def renewed_login_token(
+    claims: JWTClaims, now: Optional[datetime] = None
+) -> Optional[Tuple[str, datetime]]:
+    """Given the claims of a valid login token that a client has signed in
+    with, return a new token for the same user, and its expiry time, if
+    the client's token is due for renewal; otherwise None, and the client
+    keeps the token it has.
+
+    This makes the lifetime of a login slide: a token that is at least
+    TOKEN_RENEWAL_AGE old is replaced by one that lasts DEFAULT_TOKEN_LIFETIME
+    from now, so a client that signs in at least that often never needs to
+    go back to the third party that the user signed in with. The slide has
+    a hard limit: no token lasts longer than TOKEN_RENEWAL_CAP from the
+    sign-in that the chain of tokens started with. That time travels with
+    the renewed tokens in the 'auth_time' claim; for a token that was
+    issued at a sign-in it is the token's 'iat' claim.
+
+    Tokens are not renewed on Netskrafl: there a token stands for a login
+    at the host application, which decides how long that login lasts."""
+    if NETSKRAFL:
+        return None
+    user_id = claims.get("sub", "")
+    iat = claims.get("iat")
+    if not user_id or iat is None:
+        # Not a token that we can date
+        return None
+    if now is None:
+        now = datetime.now(UTC)
+    issued = _claim_time(iat)
+    if now - issued < TOKEN_RENEWAL_AGE:
+        # A recent token: keep it
+        return None
+    auth_claim = claims.get("auth_time")
+    auth_time = issued if auth_claim is None else _claim_time(auth_claim)
+    expires = min(now + DEFAULT_TOKEN_LIFETIME, auth_time + TOKEN_RENEWAL_CAP)
+    if expires <= _expiry_of(claims):
+        # The hard limit leaves nothing to gain: the client's token
+        # already lasts as long as a new one would
+        return None
+    return _encode_login_token(user_id, now, expires, auth_time), expires
 
 
 def verify_malstadur_token(token: str) -> Tuple[bool, Optional[JWTClaims]]:
