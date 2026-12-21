@@ -381,6 +381,7 @@ def _decode_claims(
         # PyJWT accepts a list of audiences; we only ever issue a single one
         raise jwt.InvalidTokenError("Claim 'aud' must be a string")
     auth_time = payload.get("auth_time")
+    # A bool is an int to isinstance(), so it has to be ruled out by name
     if auth_time is not None and (
         isinstance(auth_time, bool) or not isinstance(auth_time, (int, float))
     ):
@@ -416,11 +417,12 @@ def log_paywall(user: User, reason: str) -> None:
     )
 
 
-def _claim_time(value: float | datetime) -> datetime:
-    """Return a time claim of a JWT as a timezone-aware datetime"""
+def _claim_time(value: int | float | datetime) -> datetime:
+    """Return a time claim of a JWT as a timezone-aware datetime. A decoded
+    token has the claim as a number of seconds, normally a whole number."""
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
-    return datetime.fromtimestamp(float(value), UTC)
+    return datetime.fromtimestamp(value, UTC)
 
 
 def _expiry_of(claims: JWTClaims) -> datetime:
