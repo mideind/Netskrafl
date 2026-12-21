@@ -377,13 +377,15 @@ def wordcheck_api() -> ResponseType:
     words: List[str] = rq.get_list("words")
     word: str = rq["word"]
 
+    if not words:
+        # No words to check: the request is malformed, for instance because its
+        # body was lost on the way. Answer with an error status, since a client
+        # can take a plain ok=False to mean that the word is not valid.
+        return jsonify(ok=False), 400
+
     # Sanity check the word list: we should never need to check more than 16 words
     # (major-axis word plus up to 15 cross-axis words)
-    if (
-        not words
-        or len(words) > BOARD_SIZE + 1
-        or any(len(w) > BOARD_SIZE for w in words)
-    ):
+    if len(words) > BOARD_SIZE + 1 or any(len(w) > BOARD_SIZE for w in words):
         return jsonify(ok=False)
 
     # If a locale is included in the request,

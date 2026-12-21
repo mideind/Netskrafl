@@ -9,8 +9,34 @@
 """
 
 import random
+from typing import Iterator
+
+import pytest
 
 from utils import CustomClient, get_session_dict, login_anonymous_user
+from skrafldb import Client, UserModel
+
+# The tests in this module share one device, and thus one guest user
+GUEST_USER_ID = "anon:device9999991"
+
+
+def delete_guest() -> None:
+    """Delete the user record of the guest, if there is one"""
+    with Client.get_context():
+        UserModel.delete(GUEST_USER_ID)
+
+
+@pytest.fixture(autouse=True)
+def fresh_guest() -> Iterator[None]:
+    """Start each test without the guest's user record, and leave none
+    behind. A guest who has signed in with an account keeps the user id,
+    and the device is from then on refused as a guest (409): without this,
+    the record that test_anonymous_upgrade leaves behind fails every later
+    guest sign-in, in this run and in the next ones against the same
+    database."""
+    delete_guest()
+    yield
+    delete_guest()
 
 
 def test_anonymous_login(client: CustomClient, u1: str) -> None:
@@ -44,7 +70,7 @@ def test_anonymous_login(client: CustomClient, u1: str) -> None:
     assert resp.json.get("result", -1) == 0
     # Check that the Flask session cookie contains expected values
     sd = get_session_dict(client)
-    assert sd.get("userid", "") == "anon:device9999991"
+    assert sd.get("userid", "") == GUEST_USER_ID
     assert sd.get("method", "") == "Anonymous"
     # Attempt to challenge another user, which should fail with a 401 status (Unauthorized)
     resp = client.post("/challenge", json=dict(destuser=u1, duration=0))
@@ -94,7 +120,7 @@ def test_anonymous_upgrade(client: CustomClient, u1: str) -> None:
     assert resp.status_code == 200
     # Verify that the session is an anonymous session
     sd = get_session_dict(client)
-    assert sd.get("userid", "") == "anon:device9999991"
+    assert sd.get("userid", "") == GUEST_USER_ID
     assert sd.get("method", "") == "Anonymous"
     # Attempt an online check, which should fail (not allowed for anonymous users)
     resp = client.post("/onlinecheck", json=dict(user=u1))
@@ -113,13 +139,13 @@ def test_anonymous_upgrade(client: CustomClient, u1: str) -> None:
     assert resp.json.get("status") == "success"
     # Verify that the session is now a regular session
     sd = get_session_dict(client)
-    assert sd.get("userid", "") == "anon:device9999991"
+    assert sd.get("userid", "") == GUEST_USER_ID
     assert sd.get("method", "") == "Google"
     # Verify that the returned login dictionary is as expected
     assert resp.json.get("status", "") == "success"
     assert resp.json.get("token", "") > ""
     assert resp.json.get("expires", "") != ""
-    assert resp.json.get("user_id", "") == "anon:device9999991"
+    assert resp.json.get("user_id", "") == GUEST_USER_ID
     assert resp.json.get("account", "") == sub
     assert resp.json.get("method", "") == "Google"
     assert resp.json.get("locale", "") == "en_US"
