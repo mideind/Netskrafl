@@ -55,7 +55,13 @@ from basics import (
     RequestData,
 )
 
-from skrafluser import User, UserLoginDict, verify_explo_token
+from skrafluser import (
+    JWTClaims,
+    User,
+    UserLoginDict,
+    renewed_login_token,
+    verify_explo_token,
+)
 
 # URL to validate Facebook login token, in /oauth_fb endpoint
 FACEBOOK_TOKEN_VALIDATION_URL = (
@@ -666,7 +672,12 @@ def oauth_explo(request: Request) -> ResponseType:
     in any of the other login methods and is returned to the client in the
     UserLoginDict instance. The client can then use that token for subsequent
     logins, without having to go through the third party OAuth flow again.
-    The token is by default valid for 30 days."""
+    The token is by default valid for 30 days. A token that is more than
+    a day old is answered with a new one, valid for 30 days from now, which
+    the client stores in its place: a client that signs in regularly thus
+    stays signed in, for up to a year from the third party sign-in (see
+    renewed_login_token() in skrafluser.py). A client that ignores the new
+    token carries on with the old one, as before."""
     if DEV_SERVER:
         # The 'fail' parameter is used for testing purposes only.
         # If sent by the client, we respond with the error code requested.
@@ -715,6 +726,7 @@ def oauth_explo(request: Request) -> ResponseType:
 
     uld: Optional[UserLoginDict] = None
     userid: Optional[str] = None
+    claims: Optional[JWTClaims] = None
 
     try:
         if testing:
@@ -732,10 +744,18 @@ def oauth_explo(request: Request) -> ResponseType:
         if not sub:
             raise ValueError("Missing user id")
         # Note that we return the original token to the client,
-        # as we want to re-use it until it expires
+        # as we want to re-use it until it is due for renewal
         uld = User.login_by_id(sub, previous_token=token)
         if uld is None:
             raise ValueError("User id not found")
+        if claims is not None:
+            renewal = renewed_login_token(claims)
+            if renewal is not None:
+                # The token is due for renewal: hand the client a new one,
+                # with its expiry time, to store instead of the original
+                new_token, expires = renewal
+                uld["token"] = new_token
+                uld["expires"] = expires.isoformat()
         userid = uld["user_id"]
         uld["method"] = "Explo"
         sd = SessionDict(
