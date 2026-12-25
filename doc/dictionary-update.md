@@ -112,16 +112,22 @@ CDN's storage (step 5). GoSkrafl's gitignored `go-app/env.yaml` (`ACCESS_KEY`,
    riddle of 2026-06-25 was generated in April with *auglýsir*, 84 points,
    as its solution. *Gaslýsir* came into the full list in September and
    scores 110 on the same board. That riddle had been played by then.)
-   For every riddle in the `riddles` table from today on, replay its board
-   and rack through GoSkrafl's move generator, built with the new
-   dictionary of step 6, and compare: the stored solution must be the
-   single best move, with the stored score. There is no tool for this in
-   either repository yet; a short Go program that calls
-   `HandleMovesRequest` (what `/moves` runs) for each riddle does it in
-   seconds. A riddle that fails is generated anew for its date, or its
-   stored solution is corrected, before the backends are deployed. The
-   riddle of the current day is already published in the real-time
-   database, which an edit of its row does not change.
+   GoSkrafl's `cmd/check-riddles` replays the stored riddles with the
+   dictionary of its checkout and lists those whose stored solution is no
+   longer the single best move, with the stored score. Run it in the
+   GoSkrafl checkout that has the new dictionary of step 6, on the riddles
+   of Netskrafl's database (it checks those from today on):
+
+   ```bash
+   psql "$DATABASE_URL" -At -c "select json_agg(json_build_object(
+     'date', date, 'locale', locale, 'riddle', riddle_json)) from riddles" \
+     | go run ./cmd/check-riddles -
+   ```
+
+   A riddle that fails is generated anew for its date, or its stored
+   solution is corrected, before the backends are deployed. The riddle of
+   the current day is already published in the real-time database, which
+   an edit of its row does not change.
 10. **Deploy, lowest impact first** *(changed in November 2026)*: Skrafl
     (`--no-promote`, check `/?rack=<word>` on the version's own address, then
     move the traffic); GoSkrafl's `moves` service in the development project,
