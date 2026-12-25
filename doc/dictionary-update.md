@@ -15,6 +15,7 @@ containers (`operations.md`); the steps that changed then are marked.
 | GoSkrafl as the sidecar in those containers | `dicts/*.bin.dawg` committed in the GoSkrafl repo, `go:embed`-ded | Copied by hand from `resources/` here | Built into the image from the commit pinned as `GOSKRAFL_COMMIT` in the `Dockerfile` |
 | GoSkrafl as the App Engine `moves` service, in the development project (Málstaður's word checks for Netskrafl) and in Explo's production project (the Explo apps' word checks) | the same embedded files | the same | GoSkrafl's own deploy scripts, one per project |
 | Skrafl (the word-helper site, repo `vthorsteinsson/Skrafl`, on App Engine in a project of its own) | its own copies of `ordalisti.full.sorted.txt`, `ordalisti.add.txt`, `ordalisti.remove.txt`, built into a pickled DAWG by its own stdlib-only `dawgbuilder.py` | Copied by hand from `resources/` here. **Rule: Skrafl's dictionary must always be identical to Netskrafl's full Icelandic dictionary.** | `gcloud app deploy --no-promote` from its repository, then move the traffic |
+| The stock of Gáta dagsins riddles (the `riddles` table of Netskrafl's database) | the best move of each riddle and its score, as the full Icelandic vocabulary stood on the day the riddle was generated | Generated months in advance by GoSkrafl's riddle generator (`cmd/gen-riddles`). **A vocabulary change does not rebuild it** | Not deployed: the riddles still to come are re-checked (step 9) |
 
 Icelandic source lists in `resources/`:
 
@@ -104,16 +105,33 @@ CDN's storage (step 5). GoSkrafl's gitignored `go-app/env.yaml` (`ACCESS_KEY`,
    uploaded). Verify its word set equals `ordalisti.bin.dawg`'s. Commit the
    lists, push (remote must be SSH).
 8. **Commit and push this repo** (lists + Dockerfile pin).
-9. **Deploy, lowest impact first** *(changed in November 2026)*: Skrafl
-   (`--no-promote`, check `/?rack=<word>` on the version's own address, then
-   move the traffic); GoSkrafl's `moves` service in the development project,
-   then in Explo's production project; then the backends with the `/deploy`
-   skill: the staging app, Netskrafl production, Explo production. A backend
-   release picks up both the CDN files and the pinned GoSkrafl commit when
-   its image is built, so a release is needed even if no Python code
-   changed. An App Engine version stays available after a deploy, so the
-   `moves` and Skrafl steps can be reverted by moving traffic back; a backend
-   release is rolled back as the skill describes.
+9. **Re-check the riddles of Gáta dagsins that are still to come.** Each
+   riddle is stored with its best move and that move's score, and a
+   vocabulary change can make both wrong: an added word can beat the stored
+   solution, and a removed word can make the solution unplayable. (The
+   riddle of 2026-06-25 was generated in April with *auglýsir*, 84 points,
+   as its solution. *Gaslýsir* came into the full list in September and
+   scores 110 on the same board. That riddle had been played by then.)
+   For every riddle in the `riddles` table from today on, replay its board
+   and rack through GoSkrafl's move generator, built with the new
+   dictionary of step 6, and compare: the stored solution must be the
+   single best move, with the stored score. There is no tool for this in
+   either repository yet; a short Go program that calls
+   `HandleMovesRequest` (what `/moves` runs) for each riddle does it in
+   seconds. A riddle that fails is generated anew for its date, or its
+   stored solution is corrected, before the backends are deployed. The
+   riddle of the current day is already published in the real-time
+   database, which an edit of its row does not change.
+10. **Deploy, lowest impact first** *(changed in November 2026)*: Skrafl
+    (`--no-promote`, check `/?rack=<word>` on the version's own address, then
+    move the traffic); GoSkrafl's `moves` service in the development project,
+    then in Explo's production project; then the backends with the `/deploy`
+    skill: the staging app, Netskrafl production, Explo production. A backend
+    release picks up both the CDN files and the pinned GoSkrafl commit when
+    its image is built, so a release is needed even if no Python code
+    changed. An App Engine version stays available after a deploy, so the
+    `moves` and Skrafl steps can be reverted by moving traffic back; a backend
+    release is rolled back as the skill describes.
 
 ## Verification cheat-sheet
 
@@ -121,6 +139,11 @@ CDN's storage (step 5). GoSkrafl's gitignored `go-app/env.yaml` (`ACCESS_KEY`,
   must not appear as a `resultword`.
 - GoSkrafl: `go test ./...` plus a `/wordcheck` call against the new
   version of the `moves` service.
+- Riddles: every riddle from today on still has its stored solution as the
+  single best move, with the stored score, under the new dictionary (step 9).
+  When old riddles are replayed for another reason, a difference on a past
+  date may only be a later vocabulary change: replay with the move generator
+  and dictionary of the day the riddle was generated before calling it a bug.
 - Backends: `utils/staging-check.py` on the staging app checks one valid and
   one invalid word per locale; for the word that was changed, a word check
   through the game API, and the `/deploy` skill's log checks.
